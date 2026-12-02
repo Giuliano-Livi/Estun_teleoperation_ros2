@@ -1,0 +1,16 @@
+[submodule "src/estun_description"]
+	path = src/estun_description
+	url = https://github.com/Giuliano-Livi/estun_description.git
+	branch = main
+[submodule "src/estun_mini"]
+	path = src/estun_mini
+	url = https://github.com/Giuliano-Livi/estun_mini.git
+	branch = main
+[submodule "src/estun_ros2_branch_giusto"]
+	path = src/estun_ros2_branch_giusto
+	url = https://github.com/Giuliano-Livi/estun_ros2_branch_giusto.git
+	branch = main
+[submodule "src/joint_position_ramp"]
+	path = src/joint_position_ramp
+	url = https://github.com/Giuliano-Livi/joint_position_ramp.git
+	branch = main

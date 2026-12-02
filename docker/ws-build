@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Build the whole workspace (sources in /ws/src, output in the /ws/_out volume).
+# Usage: ws-build [extra colcon args]   e.g. ws-build --packages-select joint_position_ramp
+set -eo pipefail
+source /opt/ros/humble/setup.bash
+cd /ws
+if [ ! -d /etc/ros/rosdep/sources.list.d ] || [ -z "$(ls -A "$HOME/.ros/rosdep" 2>/dev/null)" ]; then
+  sudo rosdep init 2>/dev/null || true
+  rosdep update
+fi
+sudo apt-get update -qq
+rosdep install --from-paths src --ignore-src -r -y --rosdistro humble \
+  --skip-keys warehouse_ros_mongo || \
+  echo "rosdep reported unresolved keys (often harmless, see above)"
+export COLCON_LOG_PATH=/ws/_out/log
+colcon build --symlink-install \
+  --build-base _out/build --install-base _out/install \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release "$@"

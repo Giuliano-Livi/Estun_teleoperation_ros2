@@ -1,0 +1,37 @@
+services:
+  estun:
+    build:
+      context: .
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+    image: estun-humble:latest
+    container_name: estun
+    stdin_open: true
+    tty: true
+    # Host networking: the ERI link to the robot is real-time UDP/TCP and
+    # ROS 2 discovery works with other host nodes.
+    network_mode: host
+    # SCHED_RR/FIFO threads used by the ERI SDK (needs rtprio up to 71).
+    devices:
+      - /dev/dri:/dev/dri
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      rtprio: 99
+      memlock: -1
+    environment:
+      DISPLAY: ${DISPLAY}
+      XAUTHORITY: /tmp/.docker.xauth
+      QT_X11_NO_MITSHM: "1"
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+    volumes:
+      - ./src:/ws/src
+      - estun_ws_out:/ws/_out
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${XAUTHORITY:-/dev/null}:/tmp/.docker.xauth:ro
+      - estun_ros_home:/home/ros/.ros
+
+volumes:
+  estun_ws_out:
+  estun_ros_home:
