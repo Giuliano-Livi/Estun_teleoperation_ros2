@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "/home/giuliano-livi/Desktop/Master/Year_2/Robotics_lab/src/estun_description"
+    "cmake.sourceDirectory": "/home/giuliano-livi/Desktop/Master/Year_2/Robotics_lab/src/estun_description",
+    "git.detectSubmodules": false
 }
