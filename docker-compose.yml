@@ -13,6 +13,9 @@ services:
     # Host networking: the ERI link to the robot is real-time UDP/TCP and
     # ROS 2 discovery works with other host nodes.
     network_mode: host
+    # Same IPC namespace for every container. Fast DDS shared memory does not work between
+    # containers otherwise: topics are listed but no data arrives.
+    ipc: host
     # SCHED_RR/FIFO threads used by the ERI SDK (needs rtprio up to 71).
     devices:
       - /dev/dri:/dev/dri
