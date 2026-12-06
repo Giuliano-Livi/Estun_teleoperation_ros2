@@ -19,6 +19,12 @@ services:
     # SCHED_RR/FIFO threads used by the ERI SDK (needs rtprio up to 71).
     devices:
       - /dev/dri:/dev/dri
+      # Webcam for HandJog / teleop_pkg. The container does not start if it is unplugged:
+      # comment this line out when working without the camera.
+      - /dev/video0:/dev/video0
+    # /dev/video* belongs to group "video": the non-root user needs it to open the camera.
+    group_add:
+      - video
     cap_add:
       - SYS_NICE
     ulimits:

@@ -11,7 +11,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake git git-lfs sudo iproute2 iputils-ping net-tools \
         python3-colcon-common-extensions python3-rosdep python3-vcstool \
-        python3-pip python3-venv \
         libyaml-cpp-dev libgtest-dev \
         ros-humble-ros2-control \
         ros-humble-ros2-controllers \
@@ -26,12 +25,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-humble-xacro \
         ros-humble-yaml-cpp-vendor \
         ros-humble-rmw-cyclonedds-cpp \
+        python3-pip python3-opencv v4l-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# MediaPipe needs numpy 2 / OpenCV 5, which break the system ROS packages (matplotlib, cv_bridge).
-# It lives in its own virtualenv; the ROS Python modules are reached through PYTHONPATH.
-RUN python3 -m venv /opt/handvenv \
-    && /opt/handvenv/bin/pip install --no-cache-dir mediapipe==1.2.2 pyyaml
+# MediaPipe hand tracking for teleop_pkg (not available through rosdep/apt).
+# numpy<2: ROS Humble's Python packages are built against numpy 1.x.
+RUN pip3 install --no-cache-dir "mediapipe==1.2.2" "numpy<2"
 
 # Non-root user matching the host UID so files in the mounted sources stay yours.
 # Ubuntu 22.04 images may already hold UID 1000 (ubuntu); remove it first.

@@ -1,7 +1,0 @@
-# Webcam passthrough. Used automatically by scripts/run.sh when /dev/video0 exists.
-services:
-  estun:
-    devices:
-      - /dev/video0:/dev/video0
-    group_add:
-      - "${VIDEO_GID:-44}"
