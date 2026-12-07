@@ -11,7 +11,7 @@ from rclpy.node import Node
 from teleop_pkg import hand_depth as hd
 from teleop_pkg import hand_position as hp
 from teleop_pkg.hand_tracker import HandTracker, draw_hands
-from teleop_pkg.limits import limit_target
+from teleop_pkg.limits import WORKSPACE_MM, limit_target
 
 
 BLUE = (255, 140, 0)
@@ -23,6 +23,12 @@ class TargetAssembler(Node):
         super().__init__('target_assembler')
         
         self.rate = 30 # Hz
+
+        # map the camera rectangle (x, y) and the hand depth (z) onto the robot workspace;
+        # hand_position / hand_depth read these module values at every call
+        hp.WORK_X_MM = WORKSPACE_MM['x']
+        hp.WORK_Y_MM = WORKSPACE_MM['y']
+        hd.Z_MIN_MM, hd.Z_MAX_MM = WORKSPACE_MM['z']
 
         # initialization
         self.show_skeleton = hp.SHOW_SKELETON

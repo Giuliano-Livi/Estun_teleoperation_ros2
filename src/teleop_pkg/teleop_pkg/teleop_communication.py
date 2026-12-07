@@ -7,21 +7,26 @@ from std_msgs.msg import Float64MultiArray
 from sensor_msgs.msg import JointState
 from moveit_msgs.srv import GetPositionIK
 from geometry_msgs.msg import PoseStamped
+from estun_msgs.srv import SetDo
 # other ros related
 from tf2_ros import Buffer, TransformException, TransformListener
 from rclpy.time import Time
 from rclpy.duration import Duration
 from rclpy.node import Node
+# workspace shared with target_assembler
+from teleop_pkg.limits import WORKSPACE_MM
 
 class TeleopCommunication(Node):
     BASE_FRAME     = 'base_link'
     TOOL_FRAME     = "tool0"
-    BOX            = ((0.200, 0.460), (-0.180, 0.180), (0.110, 0.240))   # m, x / y / z limits
+    BOX            = tuple((lo / 1000.0, hi / 1000.0)                    # m, x / y / z limits
+                           for lo, hi in (WORKSPACE_MM[a] for a in 'xyz'))
     DEAD_BAND      = 0.002            # m
     TARGET_TIMEOUT = 0.5         # s
     MAX_JOINT_STEP = 1.5         # rad, larger = IK flip (a real flip is close to pi)
-    V_MAX          = 1        # m/s, max Cartesian speed of the setpoint
-    J5_MIN         = math.radians(15.0)  # wrist singularity margin
+    V_MAX          = 5        # m/s, max Cartesian speed of the setpoint
+    J5_MIN         = math.radians(5.0)  # wrist singularity margin
+    GRIPPER_PORT   = 29
 
 
     def __init__(self):
@@ -56,7 +61,7 @@ class TeleopCommunication(Node):
 
         # service
         self.ik_client = self.create_client(GetPositionIK, '/compute_ik')
-
+        self.do_client = self.create_client(SetDo, '/estun/set_do')
 
         # main loop
         self.timer = self.create_timer(1.0 / self.rate, self.update)
@@ -131,9 +136,16 @@ class TeleopCommunication(Node):
         self.target_stamp = Time.from_msg(msg.header.stamp)
 
     def grip_state_update(self, msg):
-        if msg.data != self.grip_state:
-            self.grip_state = msg.data
-            self.get_logger().info(f"Gripper {'CLOSE' if msg.data else 'OPEN'} (no gripper in simulation)")
+        if msg.data == self.grip_state:
+            return
+        self.grip_state = msg.data
+        if not self.do_client.service_is_ready():
+            self.get_logger().info(f"Gripper {'CLOSE' if msg.data else 'OPEN'}") 
+            return
+        req = SetDo.Request()
+        req.port = self.GRIPPER_PORT
+        req.value = not msg.data
+        self.do_client.call_async(req).add_done_callback(self.gripper_done)
 
     def tracking_update(self, msg):
         self.tracking = msg.data
@@ -227,7 +239,14 @@ class TeleopCommunication(Node):
             return
         self.ik_result = ([sol[n] for n in self.joint_names], setpoint)
 
-
+    def gripper_done(self, future):
+        try:
+            res = future.result()
+        except Exception as e:
+            self.get_logger().warn(f"Gripper call failed: {e}")
+            return
+        if not res.success:
+            self.get_logger().warn(f"Gripper command refused: {res.message}")
 
 
 

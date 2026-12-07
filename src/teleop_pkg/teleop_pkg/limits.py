@@ -8,6 +8,15 @@ All values in mm, robot base frame, tool pointing DOWN (orientation of pose_home
 import math
 
 # ==== SETTINGS ===========================================================================
+# Robot working region, robot base frame, mm. The ONLY place to change it:
+# teleop_communication clamps every target to it, target_assembler maps the camera rectangle
+# (x, y) and the calibrated hand depth (z) onto it, so the rectangle edge = workspace edge.
+WORKSPACE_MM = {
+    'x': (200.0, 460.0),
+    'y': (-180.0, 180.0),
+    'z': (30.0, 400.0),
+}
+
 # In this mode the tool orientation never changes (always the one of pose_home, tool pointing
 # DOWN), so the wrist centre is exactly WRIST_UP mm above the TCP and the check below is exact.
 J2_Z = 350.0         # height of the shoulder axis J2 above the base, mm
