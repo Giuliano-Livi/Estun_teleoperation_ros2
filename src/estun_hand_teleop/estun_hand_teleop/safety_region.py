@@ -48,11 +48,15 @@ DIRECTIONS = {
 }
 
 
-def why_not(x, y, z):
+DOWN = (0.0, 0.0, -1.0)                # tool direction when it points at the table
+
+
+def why_not(x, y, z, tool_dir=None):
     """ if the point is allowed, otherwise the first rule it breaks.
 
     Every `if` is one set; a point reaching the end passed all of them, so the allowed
     region is their INTERSECTION. The order only decides which reason is shown.
+    tool_dir: unit vector flange -> TCP (default DOWN); the wrist centre is WRIST_UP behind the TCP.
     """
     # hard limits of the robot
     if z < Z_FLOOR:
@@ -60,7 +64,9 @@ def why_not(x, y, z):
     r2 = x * x + y * y                             # horizontal distance from J1, squared
     if r2 < BASE_R ** 2:
         return "NEAR BASE"
-    d2 = r2 + (z + WRIST_UP - J2_Z) ** 2           # wrist centre - J2 distance, squared
+    tx, ty, tz = tool_dir or DOWN
+    wx, wy, wz = x - WRIST_UP * tx, y - WRIST_UP * ty, z - WRIST_UP * tz
+    d2 = wx * wx + wy * wy + (wz - J2_Z) ** 2      # wrist centre - J2 distance, squared
     if d2 > REACH_MAX ** 2:
         return "TOO FAR"
     if d2 < REACH_MIN ** 2:
@@ -74,12 +80,13 @@ def why_not(x, y, z):
     return ""
 
 
-def check_move(word, pos, lookahead_mm=None, home=None):
+def check_move(word, pos, lookahead_mm=None, home=None, tool_dir=None):
     """Can the robot keep moving in direction `word` from position `pos`?
 
     `word` is a command word or a direction vector (any length, only its direction counts).
     Returns (True, '') or (False, reason). Non-Cartesian words (stop, wrist, gripper)
-    and an unknown position are always allowed.
+    and an unknown position are always allowed. tool_dir: see why_not (orientation is constant
+    during a linear move).
     """
     d = DIRECTIONS.get(word) if isinstance(word, str) else word
     if d is None or pos is None:
@@ -92,12 +99,12 @@ def check_move(word, pos, lookahead_mm=None, home=None):
     if norm < 1e-9:
         return True, ""
     d = tuple(c / norm for c in d)
-    if why_not(*pos):
+    if why_not(*pos, tool_dir=tool_dir):
         # already outside (e.g. after a wrist jog): only directions back towards home
         back = sum(di * (h - p) for di, h, p in zip(d, home, pos))
         return (True, "") if back > 0 else (False, "OUTSIDE REGION: move back towards home")
     ahead = [p + lookahead_mm * di for p, di in zip(pos, d)]
-    reason = why_not(*ahead)
+    reason = why_not(*ahead, tool_dir=tool_dir)
     return (False, reason) if reason else (True, "")
 
 

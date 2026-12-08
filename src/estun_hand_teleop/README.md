@@ -50,11 +50,25 @@ ros2 launch estun_hand_teleop position_teleop.launch.py              # max_speed
 ros2 launch estun_hand_teleop position_teleop.launch.py video_file:=/path/clip.mp4 show_window:=false
 ```
 - **x, y:** wrist position inside the work rectangle drawn on the video (x 200..500, y -180..180 mm).
-- **z:** palm size, linear in 1/size between two calibrated sizes. With the palm facing the camera, hold the hand
-  at the nearest distance you want to use and press **N**, at the farthest and press **F** (saved in
-  `~/.ros/estun_hand_z_calib.json`). Palm turned away -> z is held. **Z** locks z, **R** resets the filters, **S** hides the skeleton.
-- **Follower:** `v = gain_per_s * (target - TCP)` limited to `max_speed_mps`, 2 mm dead band. Hand lost
-  (`/hand/tracking` false or stale) -> the robot stops where it is; it does not go to the last target.
+- **z:** palm width (index knuckle to pinky knuckle), linear in 1/width between two calibrated sizes. With the palm
+  facing the camera, hold the hand at the nearest distance you want to use and press **N**, at the farthest and press
+  **F** (saved in `~/.ros/estun_hand_z_calib.json`). Tilting the palm down does not change the width, so it does not
+  move z. Palm turned sideways -> z is held. **Z** locks z, **R** resets the filters, **S** hides the skeleton.
+- **Wrist pitch:** palm facing the camera = `pitch_facing_deg` (90 = tool horizontal, pointing away from the base);
+  palm facing the floor = tool pointing down; in between, proportional (`/hand/tool_pitch_deg`). Measured from the
+  palm shape (length / width), so it does not depend on the distance. Calibrate with N / F (palm facing) and **D**
+  (palm facing the floor, fingers towards the camera). **W** locks the wrist. `wrist_control:=false` holds the
+  orientation as before.
+- **Follower:** one twist with both parts, so all joints move together:
+  `v = gain_per_s * (target - follow point)` limited to `max_speed_mps`, 2 mm dead band, and
+  `w = wrist_gain_per_s * (wanted pitch - current pitch)` about the J5 axis, limited to `max_wrist_speed_rps`.
+  The follow point (`/hand/follow_mm`) is the wrist (J5 axis) + the wrist-TCP distance straight down: the TCP while
+  the tool points down. So the hand moves the wrist, and the palm tilt turns the tool about the wrist; the TCP
+  swings with it (its position is not held). Hand lost (`/hand/tracking` false or stale) -> the robot stops where
+  it is; it does not go to the last target.
+- **Singularities are left to MoveIt Servo.** Tilting from down towards horizontal brings J5 towards 0 (tool in line
+  with the forearm, wrist singularity): Servo slows the whole twist down and stops before it (in simulation at about
+  J5 = 0.25 rad), so position following also slows while the pitch target is beyond that point.
 - The target passes the elbow-singularity limiter (`safety_region.limit_target`, shown as `LIMIT` on the video);
   the common safety layers above still apply.
 - When a hand first appears the target jumps to the hand position and the robot goes there at up to

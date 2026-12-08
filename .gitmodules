@@ -14,3 +14,7 @@
 	path = src/joint_position_ramp
 	url = https://github.com/Giuliano-Livi/joint_position_ramp.git
 	branch = main
+[submodule "src/cartesian_position_ramp"]
+	path = src/cartesian_position_ramp
+	url = https://github.com/Giuliano-Livi/cartesian_position_ramp.git
+	branch = main
