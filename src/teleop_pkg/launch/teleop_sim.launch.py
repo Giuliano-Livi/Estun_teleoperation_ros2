@@ -1,12 +1,12 @@
-"""Hand teleoperation of the ER4-550-MI in simulation.
+"""Hand teleoperation of the ER4-550-MI, in simulation or on the real robot.
 
-Starts the estun_mini bringup with fake hardware and forward_position_controller active,
-then the two teleop nodes:
+Starts the estun_mini bringup with forward_position_controller active, then the two teleop nodes:
     target_assembler      camera + MediaPipe -> /hand/target_mm, /hand/gripper, /hand/tracking
     teleop_communication  hand target -> box clamp, step limit, IK -> /forward_position_controller/commands
 
-    ros2 launch teleop_pkg teleop_sim.launch.py
-    ros2 launch teleop_pkg teleop_sim.launch.py use_camera:=false   # no camera, publish targets by hand
+    ros2 launch teleop_pkg teleop_sim.launch.py                       # simulation (fake hardware)
+    ros2 launch teleop_pkg teleop_sim.launch.py use_camera:=false     # no camera, publish targets by hand
+    ros2 launch teleop_pkg teleop_sim.launch.py use_fake_hardware:=false robot_ip:=192.168.6.63   # real robot
 """
 
 from launch import LaunchDescription
@@ -21,7 +21,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     use_camera = LaunchConfiguration("use_camera")
 
-    # Fake hardware; enable_servo:=true activates forward_position_controller
+    # enable_servo:=true activates forward_position_controller
     # (servo_node is started too but stays idle until start_servo is called).
     bringup = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -30,7 +30,8 @@ def generate_launch_description():
             )
         ),
         launch_arguments={
-            "use_fake_hardware": "true",
+            "use_fake_hardware": LaunchConfiguration("use_fake_hardware"),
+            "robot_ip": LaunchConfiguration("robot_ip"),
             "enable_servo": "true",
         }.items(),
     )
@@ -57,6 +58,16 @@ def generate_launch_description():
                 "use_camera",
                 default_value="true",
                 description="Start target_assembler (webcam hand tracking).",
+            ),
+            DeclareLaunchArgument(
+                "use_fake_hardware",
+                default_value="true",
+                description="true = simulation (mock hardware), false = real ER4 over ERI.",
+            ),
+            DeclareLaunchArgument(
+                "robot_ip",
+                default_value="192.168.6.63",
+                description="IP of the ESTUN controller (real robot only).",
             ),
             bringup,
             teleop_communication,

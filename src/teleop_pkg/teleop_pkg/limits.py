@@ -14,7 +14,7 @@ import math
 WORKSPACE_MM = {
     'x': (200.0, 460.0),
     'y': (-180.0, 180.0),
-    'z': (30.0, 400.0),
+    'z': (100.0, 300.0),
 }
 
 # In this mode the tool orientation never changes (always the one of pose_home, tool pointing
