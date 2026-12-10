@@ -7,10 +7,11 @@ Starts the estun_mini bringup with forward_position_controller active, then the 
     ros2 launch teleop_pkg teleop_sim.launch.py                       # simulation (fake hardware)
     ros2 launch teleop_pkg teleop_sim.launch.py use_camera:=false     # no camera, publish targets by hand
     ros2 launch teleop_pkg teleop_sim.launch.py use_fake_hardware:=false robot_ip:=192.168.6.63   # real robot
+    ros2 launch teleop_pkg teleop_sim.launch.py speed_plot:=true      # + live joint speed plot (debug)
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -52,6 +53,14 @@ def generate_launch_description():
         condition=IfCondition(use_camera),
     )
 
+    # debug only: live plot of measured / commanded joint speeds (listens, publishes nothing)
+    speed_plot = ExecuteProcess(
+        cmd=["python3", PathJoinSubstitution(
+            [FindPackageShare("teleop_pkg"), "tools", "joint_speed_plot.py"])],
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("speed_plot")),
+    )
+
     return LaunchDescription(
         [
             DeclareLaunchArgument(
@@ -69,8 +78,14 @@ def generate_launch_description():
                 default_value="192.168.6.63",
                 description="IP of the ESTUN controller (real robot only).",
             ),
+            DeclareLaunchArgument(
+                "speed_plot",
+                default_value="false",
+                description="Open the live joint speed plot (tools/joint_speed_plot.py), for debugging.",
+            ),
             bringup,
             teleop_communication,
             target_assembler,
+            speed_plot,
         ]
     )

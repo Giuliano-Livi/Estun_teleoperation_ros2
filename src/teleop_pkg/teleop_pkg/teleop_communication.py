@@ -1,385 +1,516 @@
+"""Command node: hand target -> safety checks -> IK -> joint commands for the ER4.
+
+Works the same in simulation (fake hardware) and on the real robot:
+    hand target (mm) -> safety box, dead band, step limit -> MoveIt /compute_ik (tool pointing down)
+    -> wrist override (J4, tool pitch) -> singularity / jump checks -> joint ramp (speed + acceleration
+    limits) -> /forward_position_controller/commands at 100 Hz
+
+Subscribes /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_deg, /hand/tool_pitch_deg,
+           /hand/orient_tracking, /joint_states, TF base_link -> tool0
+Publishes  /forward_position_controller/commands, /hand/tcp_mm (robot dot in the target_assembler window)
+Services   /compute_ik (MoveIt), /estun/set_do (gripper, real robot only)
+"""
 import math
+from dataclasses import dataclass
+
 import rclpy
-# message types
-from geometry_msgs.msg import PointStamped
-from std_msgs.msg import Bool, Float64
-from std_msgs.msg import Float64MultiArray
-from sensor_msgs.msg import JointState
-from moveit_msgs.srv import GetPositionIK
-from geometry_msgs.msg import PoseStamped
 from estun_msgs.srv import SetDo
-# other ros related
-from tf2_ros import Buffer, TransformException, TransformListener
-from rclpy.time import Time
+from geometry_msgs.msg import PointStamped, PoseStamped
+from moveit_msgs.srv import GetPositionIK
 from rclpy.duration import Duration
 from rclpy.node import Node
-# workspace shared with target_assembler
+from rclpy.time import Time
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool, Float64, Float64MultiArray
+from tf2_ros import Buffer, TransformException, TransformListener
+
 from teleop_pkg.limits import WORKSPACE_MM
 
+# --- Node settings ------------------------------------------------------------------------------
+
+RATE_HZ = 100                      # command rate: the controller (250 Hz) interpolates between commands
+BASE_FRAME = 'base_link'
+TOOL_FRAME = 'tool0'
+MAP_FRAME_ID = 'estun_world'       # frame name used by target_assembler for the mm points
+JOINT_NAMES = [f'joint_{i}' for i in range(1, 7)]
+TF_MAX_AGE_S = 0.25                # older tool0 TF = robot state unknown: do not move
+TARGET_TIMEOUT = 0.5               # s, hand inputs older than this are ignored (hold)
+
+# --- Cartesian motion ---------------------------------------------------------------------------
+
+BOX = tuple((lo / 1000.0, hi / 1000.0)                 # m, x / y / z limits shared with target_assembler
+            for lo, hi in (WORKSPACE_MM[axis] for axis in 'xyz'))
+DEAD_BAND = 0.002                  # m, smaller target changes are hand jitter: no new IK
+V_MAX = 5.0                        # m/s, set point speed once the hand is reached (5 = joint caps only)
+V_APPROACH = 0.05                  # m/s, set point speed until the hand is reached
+APPROACH_TOL = 0.01                # m, the approach is over when the set point is this close
+REAPPROACH_JUMP_M = 0.05           # m, a bigger goal jump (e.g. leaving the zoom) is approached slowly;
+#                                    above a fast hand move per frame
+
+# --- IK and safety ------------------------------------------------------------------------------
+
+IK_GROUP = 'estun_mini_manipulator'
+IK_TIMEOUT_S = 0.005               # KDL answers in ~1 ms near the seed; no answer = hold
+MAX_JOINT_STEP = 1.5               # rad, larger = IK flip (a real flip is close to pi)
+J5_MIN = math.radians(5.0)         # wrist singularity margin
+
+# --- Wrist gestures -----------------------------------------------------------------------------
+
+W_MAX = 5.0                        # rad/s, max speed of the J4 and pitch commands
+J4_LIMIT = math.radians(170.0)     # |J4| limit (joint limit 190 deg)
+J5_LIMIT = math.radians(115.0)     # |J5| limit (URDF 120 deg)
+PITCH_SIGN = 1.0                   # flip to -1.0 if the tool tilts the wrong way in RViz
+
+# --- Joint ramp ---------------------------------------------------------------------------------
+
+SPEED_SCALE = 1.0                  # 1.0 = current lab limits (5% of datasheet); 2.0 = twice as fast
+ACC_SCALE = 1.0
+JOINT_V_MAX = tuple(SPEED_SCALE * v for v in (0.42, 0.35, 0.45, 0.57, 0.61, 0.71))   # rad/s
+JOINT_A_MAX = tuple(ACC_SCALE * a for a in (1.18, 0.75, 1.15, 4.53, 2.09, 2.70))     # rad/s^2
+GOAL_PERIOD_START = 1.0 / 30.0     # s, first guess of the interval between goals (camera rate)
+PERIOD_SMOOTH = 0.2                # smoothing of the measured interval between goals (1 = none)
+PERIOD_LIMITS = (0.01, 0.1)        # s, the measured interval is kept inside this range
+
+# --- Gripper ------------------------------------------------------------------------------------
+
+GRIPPER_PORT = 29                  # digital output: True = open, False = closed
+
+Point3 = tuple[float, float, float]
+
+
+@dataclass
+class HandInput:
+    """Latest values received from target_assembler."""
+    target_mm: Point3 | None = None
+    target_stamp: Time | None = None
+    is_tracking: bool = False             # right hand seen
+    j4_target: float | None = None        # rad
+    j4_stamp: Time | None = None
+    pitch_target: float | None = None     # rad, 0 = tool pointing down
+    pitch_stamp: Time | None = None
+    is_orient_tracking: bool = False      # left hand drives the pitch
+    is_gripper_closed: bool = False
+
+
+@dataclass
+class IkAnswer:
+    """IK result for one Cartesian set point; joints is None when there is no solution."""
+    joints: list[float] | None
+    setpoint: Point3
+
+
+# --- Helpers ------------------------------------------------------------------------------------
+
+def clamp(value: float, low: float, high: float) -> float:
+    """value limited to [low, high]."""
+    return max(low, min(high, value))
+
+
+def step_towards(current: float, target: float, max_step: float) -> float:
+    """current moved towards target by at most max_step."""
+    return current + clamp(target - current, -max_step, max_step)
+
+
+def synced_velocities(q_from: list[float], q_to: list[float], duration_s: float) -> list[float]:
+    """Velocities reaching q_to in duration_s, slowed by one common factor to respect JOINT_V_MAX.
+
+    The common factor keeps the joints in sync, so the motion stays on a straight line in joint space.
+    """
+    velocities = [(to - frm) / duration_s for frm, to in zip(q_from, q_to)]
+    scale = min([1.0] + [v_max / abs(v) for v, v_max in zip(velocities, JOINT_V_MAX) if abs(v) > 1e-9])
+    return [scale * v for v in velocities]
+
+
+def limited_joint_step(q: float, v_prev: float, q_goal: float, v_wanted: float, a_max: float,
+                       dt: float) -> tuple[float, float]:
+    """One cycle of one joint: braking, acceleration limit and exact landing. Returns (q, v)."""
+    distance = q_goal - q
+    # braking: never faster than what can still stop at the goal, v^2 = 2 a d
+    v_stop = math.sqrt(2.0 * a_max * abs(distance))
+    v = clamp(v_wanted, -v_stop, v_stop)
+    v = v_prev + clamp(v - v_prev, -a_max * dt, a_max * dt)
+    # land exactly on the goal if the acceleration limit allows it now (v_prev -> v_land) and next
+    # cycle (v_land -> 0); otherwise the discrete ramp keeps oscillating around the goal
+    v_land = distance / dt
+    if abs(v_land) <= a_max * dt and abs(v_land - v_prev) <= a_max * dt:
+        return q_goal, v_land
+    return q + v * dt, v
+
+
+# --- Joint ramp ---------------------------------------------------------------------------------
+
+class JointRamp:
+    """Interpolates the 30 Hz goals into 100 Hz commands with per-joint speed and acceleration limits."""
+
+    def __init__(self):
+        self.q_goal: list[float] | None = None    # where the ramp is heading
+        self.q_sent: list[float] | None = None    # last command sent
+        self.q_vel: list[float] | None = None     # rad/s of the last command
+        self.steps_left = 0                       # cycles left to reach q_goal
+        self.goal_period = GOAL_PERIOD_START      # measured interval between position goals, s
+        self.last_goal_time_s: float | None = None
+
+    def start_at(self, joints: list[float]) -> None:
+        """Start from the measured joints, at rest."""
+        self.q_sent = list(joints)
+        self.q_vel = [0.0] * len(joints)
+
+    def set_goal(self, q: list[float], is_new_position: bool, now_s: float) -> None:
+        """New accepted joints: reach them over the time until the next goal is expected."""
+        self.q_goal = list(q)
+        if not is_new_position:
+            self.steps_left = max(self.steps_left, 1)          # wrist only: keep the current ramp
+            return
+        if self.last_goal_time_s is not None:
+            interval = clamp(now_s - self.last_goal_time_s, *PERIOD_LIMITS)
+            self.goal_period = PERIOD_SMOOTH * interval + (1.0 - PERIOD_SMOOTH) * self.goal_period
+        self.last_goal_time_s = now_s
+        self.steps_left = max(1, round(self.goal_period * RATE_HZ))
+
+    def step(self) -> list[float] | None:
+        """Next command (rad), or None if no goal was accepted yet."""
+        if self.q_goal is None or self.q_sent is None or self.q_vel is None:
+            return None
+        dt = 1.0 / RATE_HZ
+        v_wanted = synced_velocities(self.q_sent, self.q_goal, max(self.steps_left, 1) * dt)
+        steps = [limited_joint_step(q, v_prev, q_goal, v, a_max, dt)
+                 for q, v_prev, q_goal, v, a_max
+                 in zip(self.q_sent, self.q_vel, self.q_goal, v_wanted, JOINT_A_MAX)]
+        self.q_sent = [q for q, _ in steps]
+        self.q_vel = [v for _, v in steps]
+        self.steps_left = max(self.steps_left - 1, 0)
+        return self.q_sent
+
+
+# --- Node ---------------------------------------------------------------------------------------
+
 class TeleopCommunication(Node):
-    BASE_FRAME     = 'base_link'
-    TOOL_FRAME     = "tool0"
-    BOX            = tuple((lo / 1000.0, hi / 1000.0)                    # m, x / y / z limits
-                           for lo, hi in (WORKSPACE_MM[a] for a in 'xyz'))
-    DEAD_BAND      = 0.002            # m
-    TARGET_TIMEOUT = 0.5         # s
-    MAX_JOINT_STEP = 1.5         # rad, larger = IK flip (a real flip is close to pi)
-    V_MAX          = 5        # m/s, max Cartesian speed of the setpoint
-    J5_MIN         = math.radians(5.0)  # wrist singularity margin
-    GRIPPER_PORT   = 29
-    W_MAX          = 5                      # rad/s, max speed of J4 and of the pitch
-    J4_LIMIT       = math.radians(170.0)      # |J4| limit (joint limit 190 deg)
-    J5_LIMIT       = math.radians(115.0)      # |J5| limit (URDF 120 deg)
-    PITCH_SIGN     = 1.0                      # flip to -1.0 if the tool tilts the wrong way in RViz
-    # command interpolation: each new goal is reached in small steps over the time until the next one
-    JOINT_V_MAX    = (0.42, 0.35, 0.45, 0.57, 0.61, 0.71)   # rad/s per joint (driver limits, joint_limits.yaml)
-    PERIOD_SMOOTH  = 0.2                      # smoothing of the measured interval between goals (1 = none)
-    PERIOD_LIMITS  = (0.01, 0.1)              # s, the measured interval is kept inside this range
-
-
 
     def __init__(self):
         super().__init__('teleop_communication')
-        self.rate         = 100 # rate of main loop
-        self.xyz_target   = None
-        self.grip_state   = False
-        self.tracking     = False
-        self.tcp_pos      = None
-        self.tcp_rot      = None
-        self.joint_names  = [f'joint_{i}' for i in range(1,7)]
-        self.joints       = None
-        self.joint_stamp  = None
-        self.target_stamp = None
-        self.tcp_stamp    = None
-        self.ik_pending   = False
-        self.ik_result    = None
-        self.hold_rot     = None
-        self.command      = None
-        self.j4_target    = None
-        self.j4_time      = None
-        self.pitch_target = None
-        self.pitch_time   = None
-        self.orient_trac  = False
-        self.j4_cmd       = None          # J4 actually commanded (rate limited), rad
-        self.pitch_cmd    = 0.0           # pitch actually commanded (rate limited), rad
-        self.q_base       = None          # last accepted IK solution with the tool pointing down
-        self.q_goal       = None          # last accepted joints (IK + wrist), where the ramp is heading
-        self.q_sent       = None          # joints sent last cycle (the ramp)
-        self.steps_left   = 0             # cycles left to reach q_goal
-        self.goal_period  = 1.0 / 30.0    # measured interval between position goals, s
-        self.last_goal_t  = None          # time of the last accepted position goal
 
+        self.hand = HandInput()
 
-        # Subscriber
-        self.tf_buffer   = Buffer()                                     # accumulates the tf published
-        self.tf_listener = TransformListener(self.tf_buffer, self)    # listen all the tfs published
-        self.create_subscription(PointStamped, '/hand/target_mm',       self.xyz_hand_update,        1)
-        self.create_subscription(Bool,         '/hand/gripper',         self.grip_state_update,      1)
-        self.create_subscription(Bool,         '/hand/tracking',        self.tracking_update,        1)
-        self.create_subscription(JointState,   '/joint_states',         self.joint_state_update,     1)
-        self.create_subscription(Float64,      '/hand/j4_deg',          self.j4_update,              1)
-        self.create_subscription(Float64,      '/hand/tool_pitch_deg',  self.j5_update,              1)
-        self.create_subscription(Bool,         '/hand/orient_tracking', self.orient_tracking_update, 1)
+        # robot state
+        self.joints: list[float] | None = None
+        self.tcp_pos: Point3 | None = None       # m, tool0 in base_link
+        self.tcp_rot = None                      # quaternion of tool0
+        self.tcp_stamp: Time | None = None
 
+        # Cartesian set point and IK
+        self.hold_rot = None                     # tool orientation frozen at startup (tool down)
+        self.command: Point3 | None = None       # last accepted Cartesian set point, m
+        self.is_ik_pending = False
+        self.ik_answer: IkAnswer | None = None
+        self.q_base: list[float] | None = None   # last accepted IK solution with the tool pointing down
+        self.approached = False                  # False = moving towards the hand: slow (V_APPROACH)
 
+        # wrist commands (rate limited)
+        self.j4_cmd: float | None = None         # rad
+        self.pitch_cmd = 0.0                     # rad
 
-        # Publisher
-        self.pub_setpoint = self.create_publisher(Float64MultiArray, '/forward_position_controller/commands', 1)
-        self.pub_tcp      = self.create_publisher(PointStamped, '/hand/tcp_mm', 1)
+        self.ramp = JointRamp()
 
-        # service
+        self.tf_buffer = Buffer()                # keeps the recent TF so lookups can be answered
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        self.create_subscription(PointStamped, '/hand/target_mm', self.on_hand_target, 1)
+        self.create_subscription(Bool, '/hand/gripper', self.on_gripper, 1)
+        self.create_subscription(Bool, '/hand/tracking', self.on_tracking, 1)
+        self.create_subscription(JointState, '/joint_states', self.on_joint_states, 1)
+        self.create_subscription(Float64, '/hand/j4_deg', self.on_j4, 1)
+        self.create_subscription(Float64, '/hand/tool_pitch_deg', self.on_pitch, 1)
+        self.create_subscription(Bool, '/hand/orient_tracking', self.on_orient_tracking, 1)
+
+        self.command_pub = self.create_publisher(Float64MultiArray, '/forward_position_controller/commands', 1)
+        self.tcp_pub = self.create_publisher(PointStamped, '/hand/tcp_mm', 1)
+
         self.ik_client = self.create_client(GetPositionIK, '/compute_ik')
-        self.do_client = self.create_client(SetDo, '/estun/set_do')
+        self.gripper_client = self.create_client(SetDo, '/estun/set_do')
 
-        # main loop
-        self.timer = self.create_timer(1.0 / self.rate, self.update)
+        self.timer = self.create_timer(1.0 / RATE_HZ, self.update)
 
+    # --- Main loop ------------------------------------------------------------------------------
 
-
-    def update(self):
-        if not self.get_tool_pos():
+    def update(self) -> None:
+        """One control cycle: accept safe goals, stream the ramp, ask the IK for the next set point."""
+        if not self.read_tool_pose():
             self.get_logger().warn("Waiting for tool0 TF", throttle_duration_sec=1.0)
             return
-        
-        self.publish_tcp()   # robot dot in the target_assembler window
+        self.publish_tcp()
         if self.hold_rot is None:
-            self.hold_rot = self.tcp_rot                 # freeze the startup orientation
-            self.command = self.tcp_pos                  # start the setpoint where the robot is
-            self.get_logger().info(f"Holding orientation from startup, start at {self.tcp_pos}")
-        
-        if self.joints is None or self.pub_setpoint.get_subscription_count() == 0:
+            self.start_from_current_pose()
+        if self.joints is None or self.command_pub.get_subscription_count() == 0:
             self.get_logger().warn("Waiting for joint states or forward_position_controller",
                                    throttle_duration_sec=1.0)
             return
-
-        # first cycle with joints: the startup joints (tool pointing down) are the first base solution
         if self.q_base is None:
-            self.q_base = list(self.joints)
+            self.q_base = list(self.joints)      # startup joints (tool down) = first base solution
 
-        # 1. new IK answer = candidate tool-down solution for the next position set point
-        base, command, new_base = self.q_base, self.command, False
-        if self.ik_result is not None:
-            q_ik, setpoint = self.ik_result
-            self.ik_result = None
-            if q_ik is not None:
-                base, command, new_base = q_ik, setpoint, True
-            else:
-                self.get_logger().warn("No IK solution: holding position", throttle_duration_sec=1.0)
-
-        # 2. wrist: move J4 / pitch towards the hand targets (remember the old values to undo)
-        old_wrist = (self.j4_cmd, self.pitch_cmd)
-        wrist_changed = self.update_wrist()
-
-        # 3. final joints = base solution with the wrist override; send only if safe
-        if new_base or wrist_changed:
-            q = self.wrist_override(base)
-            if self.solution_ok(q):
-                self.set_goal(q, new_base)                       # the ramp heads to it (no jump)
-                self.q_base, self.command = base, command        # accept the step
-            else:
-                self.j4_cmd, self.pitch_cmd = old_wrist          # undo the wrist step too
-                self.get_logger().warn("Near a singularity or joint jump: holding position",
-                                       throttle_duration_sec=1.0)
-
-        # 4. every cycle: one small step of the ramp towards q_goal, published to the controller
+        self.accept_new_goal()
         self.stream_command()
 
-        # hold if there is no usable hand target
-        if (self.xyz_target is None or not self.tracking
-                or self.get_clock().now() - self.target_stamp > Duration(seconds=self.TARGET_TIMEOUT)):
+        setpoint = self.next_setpoint()
+        if setpoint is not None:
+            self.request_ik(setpoint)
+
+    def start_from_current_pose(self) -> None:
+        """Freeze the startup orientation and start the set point where the robot is."""
+        self.hold_rot = self.tcp_rot
+        self.command = self.tcp_pos
+        self.get_logger().info(f"Holding orientation from startup, start at {self.tcp_pos}")
+
+    # --- Goal acceptance ------------------------------------------------------------------------
+
+    def accept_new_goal(self) -> None:
+        """Combine the latest IK answer and the wrist commands into a new ramp goal, if safe."""
+        base, command, is_new_position = self.q_base, self.command, False
+        answer, self.ik_answer = self.ik_answer, None
+        if answer is not None:
+            if answer.joints is None:
+                self.get_logger().warn("No IK solution: holding position", throttle_duration_sec=1.0)
+            else:
+                base, command, is_new_position = answer.joints, answer.setpoint, True
+
+        old_wrist = (self.j4_cmd, self.pitch_cmd)
+        is_wrist_changed = self.update_wrist()
+        if base is None or not (is_new_position or is_wrist_changed):
             return
 
-        # goal = hand target in metres, kept inside the safety box
-        goal = tuple(min(max(v / 1000.0, lo), hi) for v, (lo, hi) in zip(self.xyz_target, self.BOX))
-
-        # skip tiny changes so the IK is not called for hand jitter
-        dist = math.dist(goal, self.command)
-        if dist < self.DEAD_BAND:
+        q = self.wrist_override(base)
+        if not self.is_solution_safe(q):
+            self.j4_cmd, self.pitch_cmd = old_wrist          # undo the wrist step too
+            self.get_logger().warn("Near a singularity or joint jump: holding position",
+                                   throttle_duration_sec=1.0)
             return
+        self.ramp.set_goal(q, is_new_position, self.now_s())
+        self.q_base, self.command = base, command
 
-        # step from the last accepted setpoint towards the goal, at most V_MAX / rate per cycle
-        max_step = self.V_MAX / self.rate                  # 0.25 m/s / 100 Hz = 2.5 mm
-        k = min(1.0, max_step / dist)                      # 1.0 = goal is close enough to reach now
-        setpoint = tuple(c + k * (g - c) for c, g in zip(self.command, goal))
-
-        self.request_ik(setpoint)
-
-
-
-    def solution_ok(self, q_new):
-        '''True if q_new is safe to send; never raises'''
-        if q_new is None:                                        # IK failed
+    def is_solution_safe(self, q_new: list[float]) -> bool:
+        """True if q_new has no IK flip and does not move into the wrist singularity."""
+        if self.joints is None:
             return False
-        if max(abs(a - b) for a, b in zip(q_new, self.joints)) > self.MAX_JOINT_STEP:
-            return False                                         # flip / jump
+        if max(abs(new - now) for new, now in zip(q_new, self.joints)) > MAX_JOINT_STEP:
+            return False
         j5_now, j5_new = abs(self.joints[4]), abs(q_new[4])
-        if j5_new < self.J5_MIN and j5_new <= j5_now:            # near wrist singularity, not moving away
-            return False
-        return True
+        is_moving_into_singularity = j5_new < J5_MIN and j5_new <= j5_now   # moving away is allowed
+        return not is_moving_into_singularity
 
-    # wrist (J4 from the right hand, tool pitch from the left hand)
-    def step_towards(self, current, target, max_step):
-        '''current moved towards target by at most max_step'''
-        return current + max(-max_step, min(max_step, target - current))
+    # --- Wrist (J4 from the right hand, tool pitch from the left hand) --------------------------
 
-    def update_wrist(self):
-        '''move j4_cmd / pitch_cmd towards the hand targets (rate limited); True if anything changed'''
-        now, step, changed = self.get_clock().now(), self.W_MAX / self.rate, False
-
-        def fresh(t):
-            return t is not None and now - t <= Duration(seconds=self.TARGET_TIMEOUT)
-
-        if self.j4_cmd is None:
+    def update_wrist(self) -> bool:
+        """Move j4_cmd / pitch_cmd towards the hand targets (rate limited); True if anything changed."""
+        max_step = W_MAX / RATE_HZ
+        is_changed = False
+        if self.j4_cmd is None and self.q_base is not None:
             self.j4_cmd = self.q_base[3]                         # start from the current J4
-        # J4: only while the right hand is tracked and its J4 is fresh, else hold
-        if self.tracking and self.j4_target is not None and fresh(self.j4_time):
-            target = max(-self.J4_LIMIT, min(self.J4_LIMIT, self.j4_target))
-            new = self.step_towards(self.j4_cmd, target, step)
-            changed |= new != self.j4_cmd
-            self.j4_cmd = new
-        # pitch: only while the left hand drives the wrist and its pitch is fresh, else hold
-        if self.orient_trac and self.pitch_target is not None and fresh(self.pitch_time):
-            new = self.step_towards(self.pitch_cmd, self.pitch_target, step)
-            changed |= new != self.pitch_cmd
-            self.pitch_cmd = new
-        return changed
 
-    def wrist_override(self, q_base):
-        '''tool-down IK solution -> joints sent: J4 = commanded J4, J5 = IK J5 + pitch.
-        J1-J3 (wrist position) and J6 are kept, so the tool turns about the wrist.'''
+        # J4: only while the right hand is tracked and its J4 is fresh, else hold
+        if (self.hand.is_tracking and self.hand.j4_target is not None and self.j4_cmd is not None
+                and self.is_fresh(self.hand.j4_stamp)):
+            target = clamp(self.hand.j4_target, -J4_LIMIT, J4_LIMIT)
+            new_j4 = step_towards(self.j4_cmd, target, max_step)
+            is_changed |= new_j4 != self.j4_cmd
+            self.j4_cmd = new_j4
+
+        # pitch: only while the left hand drives the wrist and its pitch is fresh, else hold
+        if (self.hand.is_orient_tracking and self.hand.pitch_target is not None
+                and self.is_fresh(self.hand.pitch_stamp)):
+            new_pitch = step_towards(self.pitch_cmd, self.hand.pitch_target, max_step)
+            is_changed |= new_pitch != self.pitch_cmd
+            self.pitch_cmd = new_pitch
+        return is_changed
+
+    def wrist_override(self, q_base: list[float]) -> list[float]:
+        """Tool-down IK solution -> joints sent: J4 = commanded J4, J5 = IK J5 + pitch.
+
+        J1-J3 (wrist position) and J6 are kept, so the tool turns about the wrist.
+        """
         q = list(q_base)
-        q[3] = self.j4_cmd
-        q[4] = max(-self.J5_LIMIT, min(self.J5_LIMIT, q_base[4] + self.PITCH_SIGN * self.pitch_cmd))
+        if self.j4_cmd is not None:
+            q[3] = self.j4_cmd
+        q[4] = clamp(q_base[4] + PITCH_SIGN * self.pitch_cmd, -J5_LIMIT, J5_LIMIT)
         return q
 
-    # command interpolation (30 Hz hand -> 100 Hz commands -> 250 Hz controller)
-    def set_goal(self, q, new_position):
-        '''new accepted joints: the ramp heads there, spread over the time until the next goal'''
-        self.q_goal = list(q)
-        if new_position:
-            now = self.get_clock().now()
-            if self.last_goal_t is not None:
-                dt = (now - self.last_goal_t).nanoseconds * 1e-9
-                dt = min(max(dt, self.PERIOD_LIMITS[0]), self.PERIOD_LIMITS[1])
-                self.goal_period = self.PERIOD_SMOOTH * dt + (1.0 - self.PERIOD_SMOOTH) * self.goal_period
-            self.last_goal_t = now
-            self.steps_left = max(1, round(self.goal_period * self.rate))
-        else:
-            self.steps_left = max(self.steps_left, 1)            # wrist only: keep the current ramp
+    # --- Cartesian set point --------------------------------------------------------------------
 
-    def stream_command(self):
-        '''one ramp step towards q_goal (same fraction for all joints, capped by JOINT_V_MAX); publish'''
-        if self.q_sent is None:
-            self.q_sent = list(self.joints)                      # start where the robot is
-        if self.q_goal is None:
-            return                                               # nothing accepted yet: send nothing
-        if self.steps_left > 0:
-            step = [(g - s) / self.steps_left for g, s in zip(self.q_goal, self.q_sent)]
-            # one common factor keeps the joints in sync; < 1 if a joint would exceed its speed
-            k = min([1.0] + [vmax / self.rate / abs(d)
-                             for d, vmax in zip(step, self.JOINT_V_MAX) if abs(d) > 1e-12])
-            self.q_sent = [s + k * d for s, d in zip(self.q_sent, step)]
-            self.steps_left -= 1
-            if self.steps_left == 0 and k < 1.0:
-                self.steps_left = 1                              # capped: keep going next cycle
-        self.publish_joint_command(self.q_sent)                  # every cycle, also when holding
+    def next_setpoint(self) -> Point3 | None:
+        """Next Cartesian set point (m) towards the hand target, or None to hold."""
+        target_mm = self.hand.target_mm
+        is_target_fresh = target_mm is not None and self.is_fresh(self.hand.target_stamp)
+        if not is_target_fresh and self.approached:
+            self.approached = False                    # hand gone: the next move is slow again
+            self.get_logger().info("Hand target lost: next approach at V_APPROACH")
+        if target_mm is None or not is_target_fresh or not self.hand.is_tracking or self.command is None:
+            return None
 
+        goal = tuple(clamp(v / 1000.0, lo, hi) for v, (lo, hi) in zip(target_mm, BOX))
+        distance = math.dist(goal, self.command)
+        self.update_approach(distance)
+        if distance < DEAD_BAND:
+            return None
 
+        speed = V_MAX if self.approached else min(V_MAX, V_APPROACH)
+        fraction = min(1.0, speed / RATE_HZ / distance)      # 1.0 = goal close enough to reach now
+        x, y, z = (c + fraction * (g - c) for c, g in zip(self.command, goal))
+        return x, y, z
 
+    def update_approach(self, distance: float) -> None:
+        """Slow approach after a big jump; full speed once the set point has caught up with the hand."""
+        if self.approached and distance > REAPPROACH_JUMP_M:
+            self.approached = False
+            self.get_logger().info(f"Target jumped {distance * 1000:.0f} mm: approaching at V_APPROACH")
+        if not self.approached and distance < APPROACH_TOL:
+            self.approached = True
+            self.get_logger().info("Hand reached: full speed (V_MAX)")
 
-    # reading the subscriptions messages
-    def xyz_hand_update(self, msg):
-        self.xyz_target = (msg.point.x, msg.point.y, msg.point.z)
-        self.target_stamp = Time.from_msg(msg.header.stamp)
+    # --- IK service -----------------------------------------------------------------------------
 
-    def grip_state_update(self, msg):
-        if msg.data == self.grip_state:
+    def request_ik(self, setpoint: Point3) -> None:
+        """Ask MoveIt for the joints putting tool0 at setpoint with the startup orientation."""
+        if self.is_ik_pending or not self.ik_client.service_is_ready():
             return
-        self.grip_state = msg.data
-        if not self.do_client.service_is_ready():
-            self.get_logger().info(f"Gripper {'CLOSE' if msg.data else 'OPEN'}") 
+        request = GetPositionIK.Request()
+        request.ik_request.group_name = IK_GROUP
+        request.ik_request.ik_link_name = TOOL_FRAME
+        # seed = last tool-down solution: the measured J4 / J5 include the wrist override
+        seed = self.q_base if self.q_base is not None else self.joints
+        request.ik_request.robot_state.joint_state.name = JOINT_NAMES
+        request.ik_request.robot_state.joint_state.position = list(seed or [])
+        pose = PoseStamped()
+        pose.header.frame_id = BASE_FRAME
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = setpoint
+        pose.pose.orientation = self.hold_rot
+        request.ik_request.pose_stamped = pose
+        request.ik_request.timeout = Duration(seconds=IK_TIMEOUT_S).to_msg()
+        request.ik_request.avoid_collisions = False
+
+        self.is_ik_pending = True
+        self.ik_client.call_async(request).add_done_callback(
+            lambda future: self.on_ik_answer(future, setpoint))
+
+    def on_ik_answer(self, future, setpoint: Point3) -> None:
+        """Store the IK result; accept_new_goal() uses it on the next cycle."""
+        self.is_ik_pending = False
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().warn(f"IK call failed: {error}", throttle_duration_sec=1.0)
             return
-        req = SetDo.Request()
-        req.port = self.GRIPPER_PORT
-        req.value = not msg.data
-        self.do_client.call_async(req).add_done_callback(self.gripper_done)
+        if response.error_code.val != response.error_code.SUCCESS:
+            self.ik_answer = IkAnswer(None, setpoint)
+            return
+        solution = dict(zip(response.solution.joint_state.name, response.solution.joint_state.position))
+        if not all(name in solution for name in JOINT_NAMES):
+            self.ik_answer = IkAnswer(None, setpoint)
+            return
+        self.ik_answer = IkAnswer([solution[name] for name in JOINT_NAMES], setpoint)
 
-    def tracking_update(self, msg):
-        self.tracking = msg.data
+    # --- Robot state ----------------------------------------------------------------------------
 
-    def get_tool_pos(self):
-        '''update self.tcp_pos with the current tool0 position in base_link (m); return True if valid and fresh'''
+    def read_tool_pose(self) -> bool:
+        """Update tcp_pos / tcp_rot from TF base_link -> tool0; True if valid and fresh."""
         self.tcp_pos = None
         try:
-            transform = self.tf_buffer.lookup_transform(self.BASE_FRAME, self.TOOL_FRAME, Time())
+            transform = self.tf_buffer.lookup_transform(BASE_FRAME, TOOL_FRAME, Time())
         except TransformException:
             return False
         stamp = Time.from_msg(transform.header.stamp)
-        age = self.get_clock().now() - stamp
-        if stamp.nanoseconds == 0 or age > Duration(seconds=0.25):
+        if stamp.nanoseconds == 0 or self.get_clock().now() - stamp > Duration(seconds=TF_MAX_AGE_S):
             return False
         t = transform.transform.translation
-        pos = (t.x, t.y, t.z)
-        if not all(map(math.isfinite, pos)):
+        position = (t.x, t.y, t.z)
+        if not all(map(math.isfinite, position)):
             return False
-        self.tcp_pos = pos
-        self.tcp_rot = transform.transform.rotation      # quaternion, needed for the orientation to hold
+        self.tcp_pos = position
+        self.tcp_rot = transform.transform.rotation
         self.tcp_stamp = stamp
         return True
 
-    def joint_state_update(self, msg):
-        pos = dict(zip(msg.name, msg.position))
-        if all(n in pos for n in self.joint_names):
-            self.joints = [pos[n] for n in self.joint_names]
-            self.joint_stamp = Time.from_msg(msg.header.stamp)
+    def on_joint_states(self, msg: JointState) -> None:
+        """Measured joints in JOINT_NAMES order (the message order is not guaranteed)."""
+        positions = dict(zip(msg.name, msg.position))
+        if all(name in positions for name in JOINT_NAMES):
+            self.joints = [positions[name] for name in JOINT_NAMES]
 
-    def j4_update(self, msg):
-        self.j4_target = math.radians(msg.data)          # wanted J4, rad
-        self.j4_time = self.get_clock().now()
+    # --- Hand inputs ----------------------------------------------------------------------------
 
-    def j5_update(self, msg):
-        self.pitch_target = math.radians(msg.data)       # wanted tool pitch, rad (0 = down)
-        self.pitch_time = self.get_clock().now()
+    def on_hand_target(self, msg: PointStamped) -> None:
+        self.hand.target_mm = (msg.point.x, msg.point.y, msg.point.z)
+        self.hand.target_stamp = Time.from_msg(msg.header.stamp)
 
-    def orient_tracking_update(self, msg):
-        self.orient_trac = msg.data
+    def on_tracking(self, msg: Bool) -> None:
+        self.hand.is_tracking = msg.data
 
+    def on_j4(self, msg: Float64) -> None:
+        self.hand.j4_target = math.radians(msg.data)
+        self.hand.j4_stamp = self.get_clock().now()
 
+    def on_pitch(self, msg: Float64) -> None:
+        self.hand.pitch_target = math.radians(msg.data)
+        self.hand.pitch_stamp = self.get_clock().now()
 
-    # publishing messages 
-    def publish_joint_command(self, q):
-        '''send 6 joint positions (rad, joint_1..joint_6) to forward_position_controller'''
+    def on_orient_tracking(self, msg: Bool) -> None:
+        self.hand.is_orient_tracking = msg.data
+
+    def is_fresh(self, stamp: Time | None) -> bool:
+        """True if stamp is newer than TARGET_TIMEOUT."""
+        return stamp is not None and self.get_clock().now() - stamp <= Duration(seconds=TARGET_TIMEOUT)
+
+    def now_s(self) -> float:
+        """ROS time in seconds."""
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    # --- Gripper --------------------------------------------------------------------------------
+
+    def on_gripper(self, msg: Bool) -> None:
+        """Send the gripper command on changes only (real robot); in simulation just log it."""
+        if msg.data == self.hand.is_gripper_closed:
+            return
+        self.hand.is_gripper_closed = msg.data
+        if not self.gripper_client.service_is_ready():
+            self.get_logger().info(f"Gripper {'CLOSE' if msg.data else 'OPEN'}")
+            return
+        request = SetDo.Request()
+        request.port = GRIPPER_PORT
+        request.value = not msg.data                        # output True = open
+        self.gripper_client.call_async(request).add_done_callback(self.on_gripper_answer)
+
+    def on_gripper_answer(self, future) -> None:
+        """Log a failed or refused gripper command."""
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().warn(f"Gripper call failed: {error}")
+            return
+        if not response.success:
+            self.get_logger().warn(f"Gripper command refused: {response.message}")
+
+    # --- Publishing -----------------------------------------------------------------------------
+
+    def stream_command(self) -> None:
+        """One ramp step towards the goal, published every cycle (also when holding)."""
+        if self.ramp.q_sent is None and self.joints is not None:
+            self.ramp.start_at(self.joints)
+        q = self.ramp.step()
+        if q is not None:
+            self.publish_joint_command(q)
+
+    def publish_joint_command(self, q: list[float]) -> None:
+        """Send 6 joint positions (rad, joint_1..joint_6) to forward_position_controller."""
         msg = Float64MultiArray()
         msg.data = [float(v) for v in q]
-        self.pub_setpoint.publish(msg)
+        self.command_pub.publish(msg)
 
-    def publish_tcp(self):
-        '''robot tool position for the target_assembler window, in mm'''
+    def publish_tcp(self) -> None:
+        """Robot tool position in mm, for the target_assembler window."""
+        if self.tcp_pos is None or self.tcp_stamp is None:
+            return
         msg = PointStamped()
         msg.header.stamp = self.tcp_stamp.to_msg()
-        msg.header.frame_id = 'estun_world'
-        msg.point.x, msg.point.y, msg.point.z = (v*1000.0 for v in self.tcp_pos)
-        self.pub_tcp.publish(msg)
-
-
-
-    # service handling
-    def request_ik(self, setpoint):
-        if self.ik_pending or not self.ik_client.service_is_ready():
-            return
-        req = GetPositionIK.Request()
-        req.ik_request.group_name = 'estun_mini_manipulator'
-        req.ik_request.ik_link_name = 'tool0'
-        # initial guess
-        req.ik_request.robot_state.joint_state.name = self.joint_names
-        # seed = last tool-down solution: the measured J4 / J5 include the wrist override
-        seed = self.q_base if self.q_base is not None else self.joints
-        req.ik_request.robot_state.joint_state.position = list(seed)
-        # target pose composition
-        pose = PoseStamped()
-        pose.header.frame_id = 'base_link'
-        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = setpoint
-        pose.pose.orientation = self.hold_rot          # quaternion saved at startup
-        req.ik_request.pose_stamped = pose
-        # solver options
-        req.ik_request.timeout = Duration(seconds=0.005).to_msg()
-        req.ik_request.avoid_collisions = False
-        # async call to the solution of the IK
-        self.ik_pending = True
-        self.ik_client.call_async(req).add_done_callback(
-            lambda future: self.ik_done(future, setpoint))
-
-    def ik_done(self, future, setpoint):
-        self.ik_pending = False
-        # try to get the result
-        try:
-            res = future.result()
-        except Exception as e:
-            self.get_logger().warn(f"IK call failed: {e}", throttle_duration_sec=1.0)
-            return
-        # checks if the result is valid
-        if res.error_code.val != res.error_code.SUCCESS:   # SUCCESS = 1
-            self.ik_result = (None, setpoint)              # "no solution" -> solution_ok() holds
-            return
-        # create a lookup table to write the angles in the right order
-        sol = dict(zip(res.solution.joint_state.name, res.solution.joint_state.position))
-        # checks if all the angles are present and stores the result
-        if not all(n in sol for n in self.joint_names):
-            self.ik_result = (None, setpoint)
-            return
-        self.ik_result = ([sol[n] for n in self.joint_names], setpoint)
-
-    def gripper_done(self, future):
-        try:
-            res = future.result()
-        except Exception as e:
-            self.get_logger().warn(f"Gripper call failed: {e}")
-            return
-        if not res.success:
-            self.get_logger().warn(f"Gripper command refused: {res.message}")
-
-
-
+        msg.header.frame_id = MAP_FRAME_ID
+        msg.point.x, msg.point.y, msg.point.z = (v * 1000.0 for v in self.tcp_pos)
+        self.tcp_pub.publish(msg)
 
 
 def main(args=None):
