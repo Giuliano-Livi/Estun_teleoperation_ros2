@@ -2,11 +2,11 @@
 
 Works the same in simulation (fake hardware) and on the real robot:
     hand target (mm) -> safety box, dead band, step limit -> MoveIt /compute_ik (tool pointing down)
-    -> wrist override (J4, tool pitch) -> singularity / jump checks -> joint ramp (speed + acceleration
+    -> wrist override (J4, J5 / J6 jog offsets) -> singularity / jump checks -> joint ramp (speed + acceleration
     limits) -> /forward_position_controller/commands at 100 Hz
 
-Subscribes /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_deg, /hand/tool_pitch_deg,
-           /hand/orient_tracking, /joint_states, TF base_link -> tool0
+Subscribes /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_jog, /hand/j5_jog, /hand/j6_jog,
+           /hand/wrist_home, /joint_states, TF base_link -> tool0
 Publishes  /forward_position_controller/commands, /hand/tcp_mm (robot dot in the target_assembler window)
 Services   /compute_ik (MoveIt), /estun/set_do (gripper, real robot only)
 """
@@ -21,7 +21,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float64, Float64MultiArray
+from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from teleop_pkg.limits import WORKSPACE_MM
@@ -56,10 +56,14 @@ J5_MIN = math.radians(5.0)         # wrist singularity margin
 
 # --- Wrist gestures -----------------------------------------------------------------------------
 
-W_MAX = 5.0                        # rad/s, max speed of the J4 and pitch commands
+W_MAX = 5.0                        # rad/s, max speed of J4 while going home
 J4_LIMIT = math.radians(170.0)     # |J4| limit (joint limit 190 deg)
 J5_LIMIT = math.radians(115.0)     # |J5| limit (URDF 120 deg)
-PITCH_SIGN = 1.0                   # flip to -1.0 if the tool tilts the wrong way in RViz
+J6_LIMIT = math.radians(350.0)     # |J6| limit (URDF 360 deg)
+JOG_SPEED = 0.4                    # rad/s, J4 / J5 / J6 speed while a gesture is held (caps 0.57 / 0.61 / 0.71)
+J4_JOG_SIGN = 1.0                  # flip to -1.0 if the J4 gestures turn the wrong way
+J5_JOG_SIGN = 1.0                  # flip to -1.0 if the J5 gestures turn the wrong way
+J6_JOG_SIGN = 1.0                  # flip to -1.0 if the J6 gestures turn the wrong way
 
 # --- Joint ramp ---------------------------------------------------------------------------------
 
@@ -84,11 +88,12 @@ class HandInput:
     target_mm: Point3 | None = None
     target_stamp: Time | None = None
     is_tracking: bool = False             # right hand seen
-    j4_target: float | None = None        # rad
-    j4_stamp: Time | None = None
-    pitch_target: float | None = None     # rad, 0 = tool pointing down
-    pitch_stamp: Time | None = None
-    is_orient_tracking: bool = False      # left hand drives the pitch
+    j4_jog: float = 0.0                   # -1, 0, +1 from the left-hand gesture
+    j4_jog_stamp: Time | None = None
+    j5_jog: float = 0.0
+    j5_jog_stamp: Time | None = None
+    j6_jog: float = 0.0
+    j6_jog_stamp: Time | None = None
     is_gripper_closed: bool = False
 
 
@@ -207,7 +212,10 @@ class TeleopCommunication(Node):
 
         # wrist commands (rate limited)
         self.j4_cmd: float | None = None         # rad
-        self.pitch_cmd = 0.0                     # rad
+        self.j5_offset = 0.0                     # rad, added to the IK J5 (jogged by the gestures)
+        self.j6_offset = 0.0                     # rad, added to the IK J6
+        self.j4_home: float | None = None        # rad, startup J4 (wrist home)
+        self.is_homing = False                   # True = wrist going home, hand wrist inputs ignored
 
         self.ramp = JointRamp()
 
@@ -218,9 +226,10 @@ class TeleopCommunication(Node):
         self.create_subscription(Bool, '/hand/gripper', self.on_gripper, 1)
         self.create_subscription(Bool, '/hand/tracking', self.on_tracking, 1)
         self.create_subscription(JointState, '/joint_states', self.on_joint_states, 1)
-        self.create_subscription(Float64, '/hand/j4_deg', self.on_j4, 1)
-        self.create_subscription(Float64, '/hand/tool_pitch_deg', self.on_pitch, 1)
-        self.create_subscription(Bool, '/hand/orient_tracking', self.on_orient_tracking, 1)
+        self.create_subscription(Float64, '/hand/j4_jog', self.on_j4_jog, 1)
+        self.create_subscription(Float64, '/hand/j5_jog', self.on_j5_jog, 1)
+        self.create_subscription(Float64, '/hand/j6_jog', self.on_j6_jog, 1)
+        self.create_subscription(Empty, '/hand/wrist_home', self.on_wrist_home, 1)
 
         self.command_pub = self.create_publisher(Float64MultiArray, '/forward_position_controller/commands', 1)
         self.tcp_pub = self.create_publisher(PointStamped, '/hand/tcp_mm', 1)
@@ -272,14 +281,14 @@ class TeleopCommunication(Node):
             else:
                 base, command, is_new_position = answer.joints, answer.setpoint, True
 
-        old_wrist = (self.j4_cmd, self.pitch_cmd)
-        is_wrist_changed = self.update_wrist()
+        old_wrist = (self.j4_cmd, self.j5_offset, self.j6_offset)
+        is_wrist_changed = self.update_wrist(base)
         if base is None or not (is_new_position or is_wrist_changed):
             return
 
         q = self.wrist_override(base)
         if not self.is_solution_safe(q):
-            self.j4_cmd, self.pitch_cmd = old_wrist          # undo the wrist step too
+            self.j4_cmd, self.j5_offset, self.j6_offset = old_wrist   # undo the wrist step too
             self.get_logger().warn("Near a singularity or joint jump: holding position",
                                    throttle_duration_sec=1.0)
             return
@@ -296,40 +305,74 @@ class TeleopCommunication(Node):
         is_moving_into_singularity = j5_new < J5_MIN and j5_new <= j5_now   # moving away is allowed
         return not is_moving_into_singularity
 
-    # --- Wrist (J4 from the right hand, tool pitch from the left hand) --------------------------
+    # --- Wrist (left hand: J4 / J5 / J6 jogged by gestures) ------------------------------------
 
-    def update_wrist(self) -> bool:
-        """Move j4_cmd / pitch_cmd towards the hand targets (rate limited); True if anything changed."""
+    def update_wrist(self, base: list[float] | None) -> bool:
+        """Jog j4_cmd and the J5 / J6 offsets with the hand gestures; True if anything changed."""
         max_step = W_MAX / RATE_HZ
         is_changed = False
         if self.j4_cmd is None and self.q_base is not None:
             self.j4_cmd = self.q_base[3]                         # start from the current J4
+            self.j4_home = self.j4_cmd                           # startup J4 = wrist home
+        if self.is_homing:
+            return self.step_home(max_step)
 
-        # J4: only while the right hand is tracked and its J4 is fresh, else hold
-        if (self.hand.is_tracking and self.hand.j4_target is not None and self.j4_cmd is not None
-                and self.is_fresh(self.hand.j4_stamp)):
-            target = clamp(self.hand.j4_target, -J4_LIMIT, J4_LIMIT)
-            new_j4 = step_towards(self.j4_cmd, target, max_step)
+        # J4: absolute command, jogged while the gesture is held and fresh, else hold
+        if self.j4_cmd is not None:
+            new_j4 = self.jogged_offset(self.j4_cmd, 0.0, J4_JOG_SIGN * self.jog(
+                self.hand.j4_jog, self.hand.j4_jog_stamp), J4_LIMIT)
             is_changed |= new_j4 != self.j4_cmd
             self.j4_cmd = new_j4
 
-        # pitch: only while the left hand drives the wrist and its pitch is fresh, else hold
-        if (self.hand.is_orient_tracking and self.hand.pitch_target is not None
-                and self.is_fresh(self.hand.pitch_stamp)):
-            new_pitch = step_towards(self.pitch_cmd, self.hand.pitch_target, max_step)
-            is_changed |= new_pitch != self.pitch_cmd
-            self.pitch_cmd = new_pitch
+        # J5 / J6: jog while the gesture is held and fresh, else hold
+        if base is not None:
+            new_j5 = self.jogged_offset(self.j5_offset, base[4], J5_JOG_SIGN * self.jog(
+                self.hand.j5_jog, self.hand.j5_jog_stamp), J5_LIMIT)
+            new_j6 = self.jogged_offset(self.j6_offset, base[5], J6_JOG_SIGN * self.jog(
+                self.hand.j6_jog, self.hand.j6_jog_stamp), J6_LIMIT)
+            is_changed |= new_j5 != self.j5_offset or new_j6 != self.j6_offset
+            self.j5_offset, self.j6_offset = new_j5, new_j6
         return is_changed
 
-    def wrist_override(self, q_base: list[float]) -> list[float]:
-        """Tool-down IK solution -> joints sent: J4 = commanded J4, J5 = IK J5 + pitch.
+    def step_home(self, max_step: float) -> bool:
+        """One cycle of the wrist home: J4 to the startup J4, J5 / J6 offsets to 0 (IK tool down).
 
-        J1-J3 (wrist position) and J6 are kept, so the tool turns about the wrist.
+        J4 at the J4 command speed, J5 / J6 at JOG_SPEED; the joint ramp limits all of them further.
+        """
+        jog_step = JOG_SPEED / RATE_HZ
+        old = (self.j4_cmd, self.j5_offset, self.j6_offset)
+        if self.j4_cmd is not None and self.j4_home is not None:
+            self.j4_cmd = step_towards(self.j4_cmd, self.j4_home, max_step)
+        self.j5_offset = step_towards(self.j5_offset, 0.0, jog_step)
+        self.j6_offset = step_towards(self.j6_offset, 0.0, jog_step)
+        if (self.j4_cmd, self.j5_offset, self.j6_offset) == (self.j4_home, 0.0, 0.0):
+            self.is_homing = False
+            self.get_logger().info("Wrist home reached")
+        return (self.j4_cmd, self.j5_offset, self.j6_offset) != old
+
+    def jog(self, direction: float, stamp: Time | None) -> float:
+        """Jog direction (-1, 0, +1) if fresh, else 0 (camera node stopped: stop jogging)."""
+        return clamp(direction, -1.0, 1.0) if self.is_fresh(stamp) else 0.0
+
+    @staticmethod
+    def jogged_offset(offset: float, base_joint: float, direction: float, limit: float) -> float:
+        """offset moved one cycle at JOG_SPEED, kept so that base_joint + offset stays in +-limit.
+
+        Clamping the offset (not only the joint) avoids wind-up: reversing acts at once at a limit.
+        """
+        joint = clamp(base_joint + offset + direction * JOG_SPEED / RATE_HZ, -limit, limit)
+        return joint - base_joint
+
+    def wrist_override(self, q_base: list[float]) -> list[float]:
+        """Tool-down IK solution -> joints sent: J4 = commanded J4, J5 / J6 = IK value + jog offset.
+
+        J1-J3 (wrist position) are kept, so the tool turns about the wrist.
         """
         q = list(q_base)
         if self.j4_cmd is not None:
             q[3] = self.j4_cmd
-        q[4] = clamp(q_base[4] + PITCH_SIGN * self.pitch_cmd, -J5_LIMIT, J5_LIMIT)
+        q[4] = clamp(q_base[4] + self.j5_offset, -J5_LIMIT, J5_LIMIT)
+        q[5] = clamp(q_base[5] + self.j6_offset, -J6_LIMIT, J6_LIMIT)
         return q
 
     # --- Cartesian set point --------------------------------------------------------------------
@@ -442,16 +485,22 @@ class TeleopCommunication(Node):
     def on_tracking(self, msg: Bool) -> None:
         self.hand.is_tracking = msg.data
 
-    def on_j4(self, msg: Float64) -> None:
-        self.hand.j4_target = math.radians(msg.data)
-        self.hand.j4_stamp = self.get_clock().now()
+    def on_j4_jog(self, msg: Float64) -> None:
+        self.hand.j4_jog = msg.data
+        self.hand.j4_jog_stamp = self.get_clock().now()
 
-    def on_pitch(self, msg: Float64) -> None:
-        self.hand.pitch_target = math.radians(msg.data)
-        self.hand.pitch_stamp = self.get_clock().now()
+    def on_j5_jog(self, msg: Float64) -> None:
+        self.hand.j5_jog = msg.data
+        self.hand.j5_jog_stamp = self.get_clock().now()
 
-    def on_orient_tracking(self, msg: Bool) -> None:
-        self.hand.is_orient_tracking = msg.data
+    def on_j6_jog(self, msg: Float64) -> None:
+        self.hand.j6_jog = msg.data
+        self.hand.j6_jog_stamp = self.get_clock().now()
+
+    def on_wrist_home(self, _msg: Empty) -> None:
+        """Key T in target_assembler: bring J4 / J5 / J6 back to the startup pose."""
+        self.is_homing = True
+        self.get_logger().info("Wrist home: J4 to startup, J5 / J6 offsets to 0")
 
     def is_fresh(self, stamp: Time | None) -> bool:
         """True if stamp is newer than TARGET_TIMEOUT."""

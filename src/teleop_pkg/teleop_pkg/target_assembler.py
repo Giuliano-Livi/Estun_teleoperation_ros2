@@ -1,14 +1,17 @@
 """Hand tracking node: webcam + MediaPipe -> hand targets for the robot.
 
-Right hand: tool position (x, y from the image, z from the hand size), gripper (pinch), J4 (hand roll).
-Left hand:  tool pitch (palm tilt).
+Right hand: tool position (x, y from the image, z from the hand size), gripper (pinch).
+Left hand:  J4 / J5 / J6 jog gestures (see wrist_gestures.py):
+            pinky up -> J4 +, pinky down -> J4 -, index up -> J5 +, index down -> J5 -,
+            thumb up -> J6 +, thumb down -> J6 -.
 
-Publishes  /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_deg, /hand/tool_pitch_deg,
-           /hand/orient_tracking
+Publishes  /hand/target_mm, /hand/tracking, /hand/gripper,
+           /hand/j4_jog, /hand/j5_jog, /hand/j6_jog (-1, 0, +1 every frame), /hand/wrist_home (on key T)
 Subscribes /hand/tcp_mm (robot tool position, drawn as the blue dot)
 
 Keys: Q/Esc quit, R reset filters, S skeleton, N/F z calibration near/far, Z lock z,
-      L/D left palm calibration facing/down, J lock J4, W lock wrist pitch, 1 zoom (fine xy motion).
+      J lock the J4 gesture, W lock the J5 / J6 gestures, T wrist home (J4 / J5 / J6 back to the startup pose),
+      1 zoom (fine xy motion).
 """
 import math
 import time
@@ -19,10 +22,11 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
-from std_msgs.msg import Bool, Float64
+from std_msgs.msg import Bool, Empty, Float64
 
 from teleop_pkg import hand_depth as hd
 from teleop_pkg import hand_position as hp
+from teleop_pkg import wrist_gestures as wg
 from teleop_pkg.hand_tracker import Hand, HandTracker, draw_hands
 from teleop_pkg.limits import WORKSPACE_MM, limit_target
 
@@ -32,17 +36,6 @@ RATE_HZ = 30                      # one update per webcam frame
 FRAME_ID = 'estun_world'
 ROBOT_FEEDBACK_TIMEOUT_S = 1.0    # robot dot hidden if /hand/tcp_mm is older than this
 WINDOW_TITLE = "Target assembler (Q = quit)"
-
-# --- Wrist gestures (from estun_hand_teleop/position_vision_node.py) ----------------------------
-
-J4_MAX_DEG = 90.0                 # J4 reached with the hand fully turned
-ROLL_DEAD_DEG = 25.0              # hand roll inside +-this -> J4 = 0 (hand edge-on)
-ROLL_FULL_DEG = 70.0              # hand roll at which J4 = +-J4_MAX_DEG
-J4_SIGN = 1.0                     # -1.0 to invert the J4 direction
-J4_DEAD_DEG = 2.0                 # published J4 changes only by at least this
-PITCH_FACING_DEG = 90.0           # left palm facing the camera -> tool horizontal
-PITCH_DOWN_DEG = 0.0              # left palm facing the floor  -> tool pointing down
-PITCH_DEAD_DEG = 3.0              # published pitch changes only by at least this
 
 # --- Zoom (fine positioning) --------------------------------------------------------------------
 
@@ -69,7 +62,9 @@ class FrameResult:
     inside: bool = True               # right wrist inside the work rectangle
     pinch_ratio: float | None = None  # thumb-index distance / hand size
     left_seen: bool = False
-    orient_tracking: bool = False     # left hand is driving the tool pitch
+    j4_jog: int = 0                   # -1, 0, +1 from the left-hand gesture
+    j5_jog: int = 0
+    j6_jog: int = 0
 
 
 @dataclass
@@ -89,14 +84,6 @@ def share_workspace_with_hand_modules() -> None:
     hp.WORK_X_MM = WORKSPACE_MM['x']
     hp.WORK_Y_MM = WORKSPACE_MM['y']
     hd.Z_MIN_MM, hd.Z_MAX_MM = WORKSPACE_MM['z']
-
-
-def roll_to_j4(roll_deg: float, dead_deg: float, full_deg: float, j4_max_deg: float) -> float:
-    """Hand roll -> J4 (deg): 0 inside +-dead_deg, linear up to +-j4_max_deg at +-full_deg."""
-    if abs(roll_deg) <= dead_deg:
-        return 0.0
-    fraction = min((abs(roll_deg) - dead_deg) / max(full_deg - dead_deg, 1e-6), 1.0)
-    return math.copysign(fraction * j4_max_deg, roll_deg)
 
 
 def split_hands(hands: list[Hand]) -> tuple[Hand | None, Hand | None]:
@@ -129,8 +116,7 @@ class TargetAssembler(Node):
         self.tracker = HandTracker(hp.CAMERA_INDEX, max_hands=2)
         self.filter_x, self.filter_y = hp.OneEuro(), hp.OneEuro()
         self.depth = hd.DepthZ()
-        self.roll = hd.HandRoll(self.depth)   # right hand: J4
-        self.tilt = hd.PalmTilt()             # left hand: tool pitch
+        self.gesture = wg.GestureFilter()     # left hand: J4 / J5 / J6 jog
         self.gripper = hp.Gripper()
         self.speed = hd.HandSpeed3()
 
@@ -143,11 +129,9 @@ class TargetAssembler(Node):
         self.pub_xy: tuple[float, float] | None = None   # mm
         self.pub_z: float | None = None                  # mm
         self.pub_closed = False
-        self.pub_j4 = 0.0
-        self.pub_pitch = PITCH_DOWN_DEG
-        self.z_started = self.j4_started = self.pitch_started = False
+        self.z_started = False
 
-        # user switches (J4 and wrist start locked: unlock with J / W once the hands are in view)
+        # user switches (J4 and J5 / J6 start locked: unlock with J / W once the hands are in view)
         self.show_skeleton = hp.SHOW_SKELETON
         self.j4_locked = True
         self.wrist_locked = True
@@ -168,10 +152,9 @@ class TargetAssembler(Node):
             ord("n"): self.calibrate_z_near,
             ord("f"): self.calibrate_z_far,
             ord("z"): self.toggle_z_lock,
-            ord("l"): self.calibrate_palm_facing,
-            ord("d"): self.calibrate_palm_down,
             ord("j"): self.toggle_j4_lock,
             ord("w"): self.toggle_wrist_lock,
+            ord("t"): self.home_wrist,
             ord("1"): self.toggle_zoom,
         }
 
@@ -180,9 +163,10 @@ class TargetAssembler(Node):
         self.target_pub = self.create_publisher(PointStamped, '/hand/target_mm', 1)
         self.gripper_pub = self.create_publisher(Bool, '/hand/gripper', 1)
         self.tracking_pub = self.create_publisher(Bool, '/hand/tracking', 1)
-        self.j4_pub = self.create_publisher(Float64, '/hand/j4_deg', 1)
-        self.pitch_pub = self.create_publisher(Float64, '/hand/tool_pitch_deg', 1)
-        self.orient_tracking_pub = self.create_publisher(Bool, '/hand/orient_tracking', 1)
+        self.j4_jog_pub = self.create_publisher(Float64, '/hand/j4_jog', 1)
+        self.j5_jog_pub = self.create_publisher(Float64, '/hand/j5_jog', 1)
+        self.j6_jog_pub = self.create_publisher(Float64, '/hand/j6_jog', 1)
+        self.wrist_home_pub = self.create_publisher(Empty, '/hand/wrist_home', 1)
 
         self.timer = self.create_timer(1.0 / RATE_HZ, self.update)
 
@@ -208,6 +192,8 @@ class TargetAssembler(Node):
             self.zoom_anchor = None                  # re-anchor where the hand comes back: no jump
         if left is not None:
             self.track_left_hand(left, width, height, now, result)
+        else:
+            self.gesture.update(None, now)           # the active jog stops after T_LOSS_S
         if self.show_skeleton:
             draw_hands(frame, [hand for hand in (right, left) if hand is not None],
                        {"Right": "POSITION", "Left": "WRIST"})
@@ -221,11 +207,11 @@ class TargetAssembler(Node):
         cv2.imshow(WINDOW_TITLE, frame)
         self.handle_key(cv2.waitKey(1) & 0xFF)
 
-    # --- Right hand: position, z, pinch, J4 -----------------------------------------------------
+    # --- Right hand: position, z, pinch ----------------------------------------------------------
 
     def track_right_hand(self, hand: Hand, frame: np.ndarray, rect: Rect, now: float,
                          result: FrameResult) -> None:
-        """Update x, y, z, J4 and the pinch ratio from the right hand."""
+        """Update x, y, z and the pinch ratio from the right hand."""
         landmarks = hand.landmarks
         height, width = frame.shape[:2]
         if now - self.t_right_seen > hp.LOST_RESET_S:
@@ -242,17 +228,11 @@ class TargetAssembler(Node):
         self.speed.update(x, y, self.depth.z_cont, now)
         self.update_published_xyz(x, y, z)
 
-        roll = self.roll.update(landmarks, width, height, now)
-        if not self.j4_locked and roll is not None:
-            self.update_published_j4(roll)
-
         result.pinch_ratio = hp.pinch_ratio(landmarks, width, height)
         self.draw_right_hand_markers(frame, landmarks, raw_px, filtered_px)
 
     def reset_right_hand_filters(self) -> None:
         """Restart every right-hand filter from scratch."""
-        self.roll.reset_filter()
-        self.j4_started = False
         self.filter_x.reset()
         self.filter_y.reset()
         self.depth.reset_filter()
@@ -278,31 +258,22 @@ class TargetAssembler(Node):
         (x_min, x_max), (y_min, y_max) = WORKSPACE_MM['x'], WORKSPACE_MM['y']
         return min(max(zoomed_x, x_min), x_max), min(max(zoomed_y, y_min), y_max)
 
-    def update_published_j4(self, roll_deg: float) -> None:
-        """Hand roll -> J4, accepted only past the dead band."""
-        j4 = J4_SIGN * roll_to_j4(roll_deg, ROLL_DEAD_DEG, ROLL_FULL_DEG, J4_MAX_DEG)
-        neutral_changed = (j4 == 0.0) != (self.pub_j4 == 0.0)    # always publish entering / leaving 0
-        if not self.j4_started or abs(j4 - self.pub_j4) >= J4_DEAD_DEG or neutral_changed:
-            self.pub_j4, self.j4_started = j4, True
-
-    # --- Left hand: tool pitch ------------------------------------------------------------------
+    # --- Left hand: J4 / J5 / J6 gestures -------------------------------------------------------
 
     def track_left_hand(self, hand: Hand, width: int, height: int, now: float,
                         result: FrameResult) -> None:
-        """Update the tool pitch from the left palm tilt; held while locked or the palm is turned."""
+        """J4 / J5 / J6 jog from the left-hand gesture (each joint 0 while its lock is on)."""
         if now - self.t_left_seen > hp.LOST_RESET_S:
-            self.tilt.reset_filter()
-            self.pitch_started = False
+            self.gesture.reset()
         self.t_left_seen = now
         result.left_seen = True
 
-        tilt = self.tilt.update(hand.landmarks, width, height, now)
-        if self.wrist_locked or self.tilt.turned or tilt is None:
-            return
-        result.orient_tracking = True
-        pitch = PITCH_FACING_DEG + tilt * (PITCH_DOWN_DEG - PITCH_FACING_DEG)
-        if not self.pitch_started or abs(pitch - self.pub_pitch) >= PITCH_DEAD_DEG:
-            self.pub_pitch, self.pitch_started = pitch, True
+        gesture = self.gesture.update(wg.classify(hand.landmarks), now)
+        jog = wg.jog_directions(gesture)
+        if not self.j4_locked:
+            result.j4_jog = jog["j4"]
+        if not self.wrist_locked:
+            result.j5_jog, result.j6_jog = jog["j5"], jog["j6"]
 
     # --- Gripper, target, publishing ------------------------------------------------------------
 
@@ -327,12 +298,10 @@ class TargetAssembler(Node):
         self.gripper_pub.publish(Bool(data=self.pub_closed))
         if result.tracking and target is not None:
             self.publish_target(target)
-        # wrist: J4 only while the right hand drives it, pitch only while the left hand drives it
-        if result.tracking and self.j4_started and not self.j4_locked:
-            self.j4_pub.publish(Float64(data=float(self.pub_j4)))
-        if result.orient_tracking:
-            self.pitch_pub.publish(Float64(data=float(self.pub_pitch)))
-        self.orient_tracking_pub.publish(Bool(data=result.orient_tracking))
+        # wrist: J4 / J5 / J6 jog every frame (0 = stop)
+        self.j4_jog_pub.publish(Float64(data=float(result.j4_jog)))
+        self.j5_jog_pub.publish(Float64(data=float(result.j5_jog)))
+        self.j6_jog_pub.publish(Float64(data=float(result.j6_jog)))
 
     def publish_target(self, target_mm: Target) -> None:
         """Hand target as a stamped point in mm."""
@@ -365,8 +334,7 @@ class TargetAssembler(Node):
         robot_z = self.draw_robot_tcp(frame, rect, target, target_px, now)
         hd.draw_z_gauge(frame, rect, self.pub_z, robot_z, self.depth)
         self.draw_hand_status(frame, result, limit, now)
-        self.draw_j4_status(frame)
-        self.draw_pitch_status(frame, result.left_seen)
+        self.draw_gesture_status(frame, result)
         self.draw_feedback_label(frame, now)
 
     def draw_right_hand_markers(self, frame: np.ndarray, landmarks, raw_px: tuple[float, float],
@@ -428,34 +396,19 @@ class TargetAssembler(Node):
         if limit:
             cv2.putText(frame, f"LIMIT: {limit}", (200, 72), FONT, 0.6, ORANGE, 2)
 
-    def draw_j4_status(self, frame: np.ndarray) -> None:
-        """Right-hand line: commanded J4, hand roll and lock state."""
-        roll = self.roll.roll
-        text = f"RIGHT: J4 {self.pub_j4:5.0f} deg"
-        if roll is not None:
-            text += f"  (hand roll {roll:4.0f} deg)"
-        colour = hp.WHITE
-        if self.j4_locked:
-            text, colour = text + "  LOCKED (J)", hp.YELLOW
-        elif roll is not None and abs(roll) <= ROLL_DEAD_DEG:
-            text += "  neutral"
-        cv2.putText(frame, text, (10, 140), FONT, 0.55, colour, 2)
-
-    def draw_pitch_status(self, frame: np.ndarray, left_seen: bool) -> None:
-        """Left-hand line: commanded pitch, palm tilt, why it is held and the calibration hint."""
-        tilt = self.tilt.tilt
-        text = f"LEFT: pitch {self.pub_pitch:4.0f} deg"
-        if tilt is not None:
-            text += f"  (palm tilt {tilt * 100:3.0f}%)"
-        colour = hp.WHITE
-        if self.wrist_locked:
-            text, colour = text + "  LOCKED (W)", hp.YELLOW
-        elif not left_seen:
-            text, colour = text + "  no left hand: held", hp.YELLOW
-        elif self.tilt.turned:
-            text, colour = text + "  palm turned: held", hp.YELLOW
-        if self.tilt.down is None:
-            text += "  (calibrate: L facing, D down)"
+    def draw_gesture_status(self, frame: np.ndarray, result: FrameResult) -> None:
+        """Left-hand line: active jog, the gesture seen and the lock states."""
+        jogs = [f"{joint} {'+' if jog > 0 else '-'}"
+                for joint, jog in (("J4", result.j4_jog), ("J5", result.j5_jog), ("J6", result.j6_jog))
+                if jog]
+        text = f"LEFT: {', '.join(jogs) or 'wrist hold'}  (gesture {self.gesture.raw or '-'})"
+        colour = hp.GREEN if jogs else hp.WHITE
+        locks = [name for name, locked in (("J4 (J)", self.j4_locked), ("J5/J6 (W)", self.wrist_locked))
+                 if locked]
+        if locks:
+            text, colour = text + f"  LOCKED {' '.join(locks)}", hp.YELLOW
+        elif not result.left_seen:
+            text, colour = text + "  no left hand", hp.YELLOW
         cv2.putText(frame, text, (10, 116), FONT, 0.55, colour, 2)
 
     def draw_feedback_label(self, frame: np.ndarray, now: float) -> None:
@@ -482,8 +435,7 @@ class TargetAssembler(Node):
     def reset_filters(self) -> None:
         self.filter_x.reset()
         self.filter_y.reset()
-        self.tilt.reset_filter()
-        self.roll.reset_filter()
+        self.gesture.reset()
         self.depth.reset_filter()
 
     def toggle_skeleton(self) -> None:
@@ -504,16 +456,6 @@ class TargetAssembler(Node):
         state = f"LOCKED at {self.pub_z:.1f}" if self.depth.locked else "free"
         self.get_logger().info(f"Z {state}")
 
-    def calibrate_palm_facing(self) -> None:
-        self.tilt.set_front()
-        if self.tilt.front:
-            self.get_logger().info(f"Left tilt calibration: PALM FACING aspect = {self.tilt.front:.2f} (saved)")
-
-    def calibrate_palm_down(self) -> None:
-        self.tilt.set_down()
-        if self.tilt.down:
-            self.get_logger().info(f"Left tilt calibration: PALM DOWN aspect = {self.tilt.down:.2f} (saved)")
-
     def toggle_zoom(self) -> None:
         self.is_zoomed = not self.is_zoomed
         self.zoom_anchor = None
@@ -524,13 +466,16 @@ class TargetAssembler(Node):
 
     def toggle_j4_lock(self) -> None:
         self.j4_locked = not self.j4_locked
-        state = f"LOCKED at {self.pub_j4:.0f} deg" if self.j4_locked else "free"
-        self.get_logger().info(f"J4 {state}")
+        self.get_logger().info(f"J4 gesture {'LOCKED' if self.j4_locked else 'free'}")
 
     def toggle_wrist_lock(self) -> None:
         self.wrist_locked = not self.wrist_locked
-        state = f"LOCKED at {self.pub_pitch:.0f} deg" if self.wrist_locked else "free"
-        self.get_logger().info(f"Wrist {state}")
+        self.get_logger().info(f"J5 / J6 gestures {'LOCKED' if self.wrist_locked else 'free'}")
+
+    def home_wrist(self) -> None:
+        """Ask teleop_communication to bring J4 / J5 / J6 back to the startup pose."""
+        self.wrist_home_pub.publish(Empty())
+        self.get_logger().info("Wrist HOME requested")
 
 
 def main(args=None):
