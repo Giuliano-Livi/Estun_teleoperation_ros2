@@ -10,6 +10,8 @@ Starts the estun_mini bringup with forward_position_controller active, then the 
     ros2 launch teleop_pkg teleop_sim.launch.py speed_plot:=true      # + live joint speed plot (debug)
 """
 
+import os
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
 from launch.conditions import IfCondition
@@ -17,6 +19,8 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+
+HAND_VENV_PYTHON = "/opt/handvenv/bin/python"   # virtualenv with numpy 2 for MediaPipe, if the image has it
 
 
 def generate_launch_description():
@@ -45,10 +49,11 @@ def generate_launch_description():
         emulate_tty=True,
     )
 
-    # MediaPipe needs numpy 2, so the camera node runs in its own virtualenv (/opt/handvenv).
-    # It still finds rclpy and teleop_pkg through PYTHONPATH (set by sourcing the workspace).
+    # Images whose MediaPipe needs numpy 2 run the camera node in their own virtualenv (HAND_VENV_PYTHON);
+    # images without it use the system python. Both find rclpy and teleop_pkg through PYTHONPATH.
+    camera_python = HAND_VENV_PYTHON if os.path.exists(HAND_VENV_PYTHON) else "python3"
     target_assembler = ExecuteProcess(
-        cmd=["/opt/handvenv/bin/python", "-m", "teleop_pkg.target_assembler"],
+        cmd=[camera_python, "-m", "teleop_pkg.target_assembler"],
         output="screen",
         emulate_tty=True,
         condition=IfCondition(use_camera),
