@@ -1,6 +1,6 @@
 """Left-hand gestures -> J4 / J5 / J6 jog directions (-1, 0, +1).
 
-Middle and ring folded, then:
+Middle and ring folded (for the pinky the ring may be half bent), then:
     pinky up   (index folded)        -> J4 +
     pinky down (index folded)        -> J4 -
 and with the pinky folded too:
@@ -27,6 +27,7 @@ GESTURE_TO_JOG = {                # gesture -> (joint, direction)
     "thumb_down": ("j6", -1),
 }
 ANGLE_TOL_DEG = 35.0              # max deviation from vertical, more = unclear gesture
+PINKY_ANGLE_TOL_DEG = 55.0        # the raised pinky leans outwards (measured ~40-65 deg from horizontal)
 MIN_LENGTH = 0.45                 # pointing finger length / palm size, shorter = points at the camera
 THUMB_OUT = 0.55                  # thumb tip - index knuckle distance / palm size above which it is out
 N_CONFIRM = 3                     # equal frames needed to start a jog (~0.1 s at 30 fps)
@@ -61,15 +62,15 @@ def thumb_out(lm, palm: float) -> bool:
     return _dist(lm[THUMB[3]], lm[INDEX[0]]) > THUMB_OUT * palm
 
 
-def vertical(start, end, palm: float) -> str | None:
-    """'up' / 'down' for the vector start -> end, None if short or oblique."""
+def vertical(start, end, palm: float, tol_deg: float = ANGLE_TOL_DEG) -> str | None:
+    """'up' / 'down' for the vector start -> end, None if short or more than tol_deg from vertical."""
     vx, vy = end.x - start.x, end.y - start.y
     if math.hypot(vx, vy) < MIN_LENGTH * palm:
         return None
     angle = math.degrees(math.atan2(-vy, vx))      # -vy: image y grows downwards
-    if abs(angle - 90.0) <= ANGLE_TOL_DEG:
+    if abs(angle - 90.0) <= tol_deg:
         return "up"
-    if abs(angle + 90.0) <= ANGLE_TOL_DEG:
+    if abs(angle + 90.0) <= tol_deg:
         return "down"
     return None
 
@@ -77,12 +78,13 @@ def vertical(start, end, palm: float) -> str | None:
 def classify(lm) -> str | None:
     """Gesture of one hand in one frame (a GESTURE_TO_JOG key) or None."""
     palm = _dist(lm[WRIST], lm[MIDDLE[0]])          # wrist -> middle knuckle = hand scale
-    if palm < 1e-6 or not (folded(lm, MIDDLE) and folded(lm, RING)):
+    if palm < 1e-6 or not folded(lm, MIDDLE):
         return None
-    if extended(lm, PINKY) and folded(lm, INDEX):    # only the pinky: J4
-        way = vertical(lm[PINKY[0]], lm[PINKY[3]], palm)
+    # only the pinky: J4. The ring follows the pinky (shared tendon), so half bent is enough here
+    if extended(lm, PINKY) and folded(lm, INDEX) and not extended(lm, RING):
+        way = vertical(lm[PINKY[0]], lm[PINKY[3]], palm, PINKY_ANGLE_TOL_DEG)
         return f"pinky_{way}" if way else None       # the thumb is ignored
-    if not folded(lm, PINKY):
+    if not (folded(lm, RING) and folded(lm, PINKY)):
         return None
     if extended(lm, INDEX):
         way = vertical(lm[INDEX[0]], lm[INDEX[3]], palm)

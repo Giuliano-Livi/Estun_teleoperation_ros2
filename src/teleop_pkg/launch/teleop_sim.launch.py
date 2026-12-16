@@ -45,9 +45,10 @@ def generate_launch_description():
         emulate_tty=True,
     )
 
-    target_assembler = Node(
-        package="teleop_pkg",
-        executable="target_assembler",
+    # MediaPipe needs numpy 2, so the camera node runs in its own virtualenv (/opt/handvenv).
+    # It still finds rclpy and teleop_pkg through PYTHONPATH (set by sourcing the workspace).
+    target_assembler = ExecuteProcess(
+        cmd=["/opt/handvenv/bin/python", "-m", "teleop_pkg.target_assembler"],
         output="screen",
         emulate_tty=True,
         condition=IfCondition(use_camera),

@@ -4,6 +4,7 @@ Right hand: tool position (x, y from the image, z from the hand size), gripper (
 Left hand:  J4 / J5 / J6 jog gestures (see wrist_gestures.py):
             pinky up -> J4 +, pinky down -> J4 -, index up -> J5 +, index down -> J5 -,
             thumb up -> J6 +, thumb down -> J6 -.
+            Pinch (thumb + index closed, as for the gripper) toggles the zoom, like key 1.
 
 Publishes  /hand/target_mm, /hand/tracking, /hand/gripper,
            /hand/j4_jog, /hand/j5_jog, /hand/j6_jog (-1, 0, +1 every frame), /hand/wrist_home (on key T)
@@ -11,7 +12,7 @@ Subscribes /hand/tcp_mm (robot tool position, drawn as the blue dot)
 
 Keys: Q/Esc quit, R reset filters, S skeleton, N/F z calibration near/far, Z lock z,
       J lock the J4 gesture, W lock the J5 / J6 gestures, T wrist home (J4 / J5 / J6 back to the startup pose),
-      1 zoom (fine xy motion).
+      1 zoom (fine xy motion, also the left-hand pinch).
 """
 import math
 import time
@@ -118,6 +119,7 @@ class TargetAssembler(Node):
         self.depth = hd.DepthZ()
         self.gesture = wg.GestureFilter()     # left hand: J4 / J5 / J6 jog
         self.gripper = hp.Gripper()
+        self.left_pinch = hp.Gripper()        # left hand: pinch toggles the zoom (same thresholds)
         self.speed = hd.HandSpeed3()
 
         # timing (0 -> the filters are reset on the first hand frame, that's intended)
@@ -262,11 +264,24 @@ class TargetAssembler(Node):
 
     def track_left_hand(self, hand: Hand, width: int, height: int, now: float,
                         result: FrameResult) -> None:
-        """J4 / J5 / J6 jog from the left-hand gesture (each joint 0 while its lock is on)."""
+        """Zoom toggle from the left pinch, else J4 / J5 / J6 jog from the gesture (0 while locked)."""
         if now - self.t_left_seen > hp.LOST_RESET_S:
             self.gesture.reset()
         self.t_left_seen = now
         result.left_seen = True
+
+        # pinch: the zoom toggles only when it closes (open -> closed), opening does nothing
+        # middle folded = a jog gesture (fist): there the thumb touches the index, it is not a pinch
+        landmarks = hand.landmarks
+        is_jog_hand = wg.folded(landmarks, wg.MIDDLE)
+        ratio = hp.PINCH_OPEN + 1.0 if is_jog_hand else hp.pinch_ratio(landmarks, width, height)
+        was_pinched = self.left_pinch.closed
+        is_pinched = self.left_pinch.update(ratio)
+        if is_pinched and not was_pinched:
+            self.toggle_zoom()                       # same as key 1: re-anchors, no jump
+        if is_pinched:
+            self.gesture.update(None, now)           # no wrist jog while pinching
+            return
 
         gesture = self.gesture.update(wg.classify(hand.landmarks), now)
         jog = wg.jog_directions(gesture)
