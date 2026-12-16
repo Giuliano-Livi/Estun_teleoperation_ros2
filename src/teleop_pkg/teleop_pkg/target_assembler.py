@@ -152,6 +152,7 @@ class TargetAssembler(Node):
         self.gesture = wg.GestureFilter()     # left hand: J4 / J5 / J6 jog
         self.left_pinch = hp.Gripper()        # left hand: pinch toggles the zoom (same thresholds)
         self.gripper = hp.Gripper()
+        self.left_pinch = hp.Gripper()        # left hand: pinch toggles the zoom (same thresholds)
         self.speed = hd.HandSpeed3()
 
         # timing (0 -> the filters are reset on the first hand frame, that's intended)
