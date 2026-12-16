@@ -4,6 +4,7 @@ Right hand: tool position (x, y from the image, z from the hand size), gripper (
 Left hand:  J4 / J5 / J6 jog gestures (see wrist_gestures.py):
             pinky up -> J4 +, pinky down -> J4 -, index up -> J5 +, index down -> J5 -,
             thumb up -> J6 +, thumb down -> J6 -.
+            Pinch (thumb + index closed, as for the gripper) toggles the zoom, like key 1.
 
 Publishes  /hand/target_mm, /hand/tracking, /hand/gripper,
            /hand/j4_jog, /hand/j5_jog, /hand/j6_jog (-1, 0, +1 every frame), /hand/wrist_home (on key T)
@@ -11,7 +12,7 @@ Subscribes /hand/tcp_mm (robot tool position, drawn as the blue dot)
 
 Keys: Q/Esc quit, R reset filters, S skeleton, N/F z calibration near/far, Z lock z,
       J lock the J4 gesture, W lock the J5 / J6 gestures, T wrist home (J4 / J5 / J6 back to the startup pose),
-      1 zoom (fine xy motion).
+      1 zoom (fine xy motion, also the left-hand pinch).
 """
 import math
 import time
@@ -40,6 +41,20 @@ WINDOW_TITLE = "Target assembler (Q = quit)"
 # --- Zoom (fine positioning) --------------------------------------------------------------------
 
 ZOOM_SCALE = 4.0                  # hand xy motion / robot xy motion in zoom: hand jitter shrinks too
+ZOOM_SCALE_Z = ZOOM_SCALE         # hand z motion / robot z motion in zoom (z range in zoom = 200 mm / this)
+PAN_EDGE_FRACTION = 0.10          # edge band of the box (per side): hand inside it slides the zoom window
+V_PAN_MAX_MM_S = 40.0             # zoom window speed with the hand at the box edge; below V_APPROACH
+PAN_MAX_DT_S = 0.1                # longer frame gaps count as this: a stalled camera never causes a jump
+
+# --- Pinch compensation (a pinch changes the hand shape: wrist landmark and palm length move) ----
+
+PINCH_HOLD_RATIO_OPEN = 0.6       # gripper open, pinch ratio below this: fingers closing -> hold xyz
+#                                   (above PINCH_OPEN 0.45, so the hold starts before the shape change)
+PINCH_HOLD_RATIO_CLOSED = 0.3     # gripper closed, pinch ratio above this: fingers opening -> hold xyz
+#                                   (just above PINCH_CLOSE 0.25: a firm pinch while carrying keeps it free)
+PINCH_SETTLE_S = 0.3              # xyz still held this long after the gripper switched: hand shape settles
+PINCH_OFFSET_MAX_MM = 30.0        # per axis: a pinch moves the landmarks ~10-20 mm, more = hand moved in the hold
+PINCH_OFFSET_FADE_S = 0.5         # gripper open: the offset fades to 0 with this time constant (~1.5 s to vanish)
 
 # --- Drawing ------------------------------------------------------------------------------------
 
@@ -69,9 +84,11 @@ class FrameResult:
 
 @dataclass
 class ZoomAnchor:
-    """Hand and target xy (mm) when the zoom was anchored; the zoomed target moves relative to them."""
+    """Hand and target (mm) when the zoom was anchored; the zoomed target moves relative to them."""
     hand_xy: tuple[float, float]      # hand position in the global (unzoomed) mapping
     target_xy: tuple[float, float]    # published target at that moment
+    hand_z: float
+    target_z: float
 
 
 # --- Helpers ------------------------------------------------------------------------------------
@@ -84,6 +101,22 @@ def share_workspace_with_hand_modules() -> None:
     hp.WORK_X_MM = WORKSPACE_MM['x']
     hp.WORK_Y_MM = WORKSPACE_MM['y']
     hd.Z_MIN_MM, hd.Z_MAX_MM = WORKSPACE_MM['z']
+
+
+def edge_depth(value: float, low: float, high: float) -> float:
+    """How deep value is in the edge band of [low, high]: -1..0 at the low edge, 0 in the middle, 0..1 at the high edge."""
+    band = PAN_EDGE_FRACTION * (high - low)
+    if value > high - band:
+        return min((value - (high - band)) / band, 1.0)
+    if value < low + band:
+        return -min((low + band - value) / band, 1.0)
+    return 0.0
+
+
+def clamp_offset(offset_mm: tuple[float, ...]) -> Target:
+    """Pinch offset limited to +-PINCH_OFFSET_MAX_MM per axis."""
+    x, y, z = (min(max(value, -PINCH_OFFSET_MAX_MM), PINCH_OFFSET_MAX_MM) for value in offset_mm)
+    return x, y, z
 
 
 def split_hands(hands: list[Hand]) -> tuple[Hand | None, Hand | None]:
@@ -117,6 +150,7 @@ class TargetAssembler(Node):
         self.filter_x, self.filter_y = hp.OneEuro(), hp.OneEuro()
         self.depth = hd.DepthZ()
         self.gesture = wg.GestureFilter()     # left hand: J4 / J5 / J6 jog
+        self.left_pinch = hp.Gripper()        # left hand: pinch toggles the zoom (same thresholds)
         self.gripper = hp.Gripper()
         self.speed = hd.HandSpeed3()
 
@@ -140,6 +174,14 @@ class TargetAssembler(Node):
         # zoom: anchored on the next right-hand frame, so entering it (or re-finding the hand) never jumps
         self.is_zoomed = False
         self.zoom_anchor: ZoomAnchor | None = None
+        self.pan_depth = (0.0, 0.0)           # x / y edge depth of the hand (-1..1), 0 = not panning
+
+        # pinch compensation: xyz frozen while the hand changes shape, then continued with an offset
+        self.pinch_held_mm: Target | None = None          # None = the target follows the hand
+        self.pinch_offset_mm: Target = (0.0, 0.0, 0.0)    # added to the measured xyz after each pinch
+        self.pinch_last_mm: Target | None = None          # output of the previous frame
+        self.t_pinch_update = -math.inf                   # time.monotonic() of the last pinch update
+        self.t_gripper_switched = -math.inf   # time.monotonic() of the last gripper change
 
         # robot feedback for the blue dot
         self.robot_tcp: Target | None = None  # mm
@@ -190,6 +232,7 @@ class TargetAssembler(Node):
         else:
             self.speed.stop()
             self.zoom_anchor = None                  # re-anchor where the hand comes back: no jump
+            self.pan_depth = (0.0, 0.0)
         if left is not None:
             self.track_left_hand(left, width, height, now, result)
         else:
@@ -198,7 +241,7 @@ class TargetAssembler(Node):
             draw_hands(frame, [hand for hand in (right, left) if hand is not None],
                        {"Right": "POSITION", "Left": "WRIST"})
 
-        self.update_gripper(result.pinch_ratio)
+        self.update_gripper(result.pinch_ratio, now)
         target, limit = self.limited_target()
         self.publish(result, target)
 
@@ -216,19 +259,24 @@ class TargetAssembler(Node):
         height, width = frame.shape[:2]
         if now - self.t_right_seen > hp.LOST_RESET_S:
             self.reset_right_hand_filters()          # hand was away: old filter state is meaningless
+        frame_dt = now - self.t_right_seen
         self.t_right_seen = now
         result.tracking = True
 
         raw_px = (landmarks[hp.WRIST].x * width, landmarks[hp.WRIST].y * height)
         filtered_px = (self.filter_x(raw_px[0], now), self.filter_y(raw_px[1], now))
         x, y, result.inside = hp.px_to_robot(*filtered_px, rect)
-        if self.is_zoomed:
-            x, y = self.zoomed_xy(x, y)
         z = self.depth.update(landmarks, width, height, now)
+        if self.is_zoomed:
+            self.pan_zoom_window(x, y, frame_dt)
+            self.anchor_zoom_if_needed(x, y, z)
+            x, y = self.zoomed_xy(x, y)
+            z = self.zoomed_z(z)
         self.speed.update(x, y, self.depth.z_cont, now)
+        result.pinch_ratio = hp.pinch_ratio(landmarks, width, height)
+        x, y, z = self.pinch_compensated_xyz((x, y, z), result.pinch_ratio, now)
         self.update_published_xyz(x, y, z)
 
-        result.pinch_ratio = hp.pinch_ratio(landmarks, width, height)
         self.draw_right_hand_markers(frame, landmarks, raw_px, filtered_px)
 
     def reset_right_hand_filters(self) -> None:
@@ -237,6 +285,47 @@ class TargetAssembler(Node):
         self.filter_y.reset()
         self.depth.reset_filter()
         self.speed.reset()
+
+    def pinch_compensated_xyz(self, measured_mm: Target, pinch_ratio: float | None, now: float) -> Target:
+        """Position frozen while the hand changes shape for a pinch, then continued with an offset: no jump.
+
+        The open hand is the reference shape: with the gripper open the offset fades back to 0,
+        so hand motion absorbed during the holds can never accumulate.
+        """
+        frame_dt = now - self.t_pinch_update
+        self.t_pinch_update = now
+        if self.is_pinch_transition(pinch_ratio, now):
+            held = self.pinch_held_mm
+            if held is None:
+                # previous frame's position: this frame may already contain part of the shape change
+                held = self.pinch_last_mm or self.apply_pinch_offset(measured_mm)
+            self.pinch_held_mm = self.pinch_last_mm = held
+            return held
+        if self.pinch_held_mm is not None:
+            # new hand shape: continue from the held point (capped: more than a shape change = hand motion)
+            self.pinch_offset_mm = clamp_offset(tuple(h - m for h, m in zip(self.pinch_held_mm, measured_mm)))
+            self.pinch_held_mm = None
+        elif not self.gripper.closed:
+            fade = math.exp(-frame_dt / PINCH_OFFSET_FADE_S)
+            self.pinch_offset_mm = clamp_offset(tuple(fade * offset for offset in self.pinch_offset_mm))
+        self.pinch_last_mm = self.apply_pinch_offset(measured_mm)
+        return self.pinch_last_mm
+
+    def is_pinch_transition(self, pinch_ratio: float | None, now: float) -> bool:
+        """True while the fingers move towards the other gripper state or just after a switch."""
+        if now - self.t_gripper_switched < PINCH_SETTLE_S:
+            return True
+        if pinch_ratio is None:
+            return False
+        if self.gripper.closed:
+            return pinch_ratio > PINCH_HOLD_RATIO_CLOSED
+        return pinch_ratio < PINCH_HOLD_RATIO_OPEN
+
+    def apply_pinch_offset(self, measured_mm: Target) -> Target:
+        """Measured position plus the pinch offset, kept inside the workspace."""
+        x, y, z = (min(max(value + offset, low), high) for value, offset, (low, high)
+                   in zip(measured_mm, self.pinch_offset_mm, (WORKSPACE_MM[axis] for axis in 'xyz')))
+        return x, y, z
 
     def update_published_xyz(self, x: float, y: float, z: float) -> None:
         """Accept the new position only past the dead bands, so hand jitter is not published."""
@@ -247,10 +336,28 @@ class TargetAssembler(Node):
         if not self.depth.locked and (not self.z_started or z != self.pub_z):
             self.pub_z, self.z_started = z, True     # the z dead band is already inside DepthZ
 
+    def anchor_zoom_if_needed(self, hand_x: float, hand_y: float, hand_z: float) -> None:
+        """Anchor the zoom at the current hand and target, so entering it (or re-finding the hand) never jumps."""
+        if self.zoom_anchor is not None:
+            return
+        # the published target already contains the pinch offset, added again after the zoom: remove it here
+        pub_x, pub_y = self.pub_xy or (hand_x, hand_y)
+        pub_z = self.pub_z if self.pub_z is not None else hand_z
+        offset_x, offset_y, offset_z = self.pinch_offset_mm
+        self.zoom_anchor = ZoomAnchor(hand_xy=(hand_x, hand_y), target_xy=(pub_x - offset_x, pub_y - offset_y),
+                                      hand_z=hand_z, target_z=pub_z - offset_z)
+
+    def zoomed_z(self, z: float) -> float:
+        """Global hand z -> zoomed target z: hand motion since the anchor divided by ZOOM_SCALE_Z."""
+        if self.zoom_anchor is None:
+            return z
+        zoomed = self.zoom_anchor.target_z + (z - self.zoom_anchor.hand_z) / ZOOM_SCALE_Z
+        return min(max(zoomed, hd.Z_MIN_MM), hd.Z_MAX_MM)
+
     def zoomed_xy(self, x: float, y: float) -> tuple[float, float]:
         """Global hand xy -> zoomed target xy: hand motion since the anchor divided by ZOOM_SCALE."""
         if self.zoom_anchor is None:
-            self.zoom_anchor = ZoomAnchor(hand_xy=(x, y), target_xy=self.pub_xy or (x, y))
+            return x, y
         hand_x0, hand_y0 = self.zoom_anchor.hand_xy
         target_x0, target_y0 = self.zoom_anchor.target_xy
         zoomed_x = target_x0 + (x - hand_x0) / ZOOM_SCALE
@@ -258,15 +365,40 @@ class TargetAssembler(Node):
         (x_min, x_max), (y_min, y_max) = WORKSPACE_MM['x'], WORKSPACE_MM['y']
         return min(max(zoomed_x, x_min), x_max), min(max(zoomed_y, y_min), y_max)
 
+    def pan_zoom_window(self, hand_x: float, hand_y: float, frame_dt: float) -> None:
+        """Hand in the edge band of the box: slide the zoom window that way (deeper = faster)."""
+        (x_min, x_max), (y_min, y_max) = WORKSPACE_MM['x'], WORKSPACE_MM['y']
+        self.pan_depth = (edge_depth(hand_x, x_min, x_max), edge_depth(hand_y, y_min, y_max))
+        if self.zoom_anchor is None:
+            return                                   # anchored this frame: nothing to slide yet
+        step_mm = V_PAN_MAX_MM_S * min(frame_dt, PAN_MAX_DT_S)
+        target_x0, target_y0 = self.zoom_anchor.target_xy
+        self.zoom_anchor.target_xy = (
+            min(max(target_x0 + self.pan_depth[0] * step_mm, x_min), x_max),
+            min(max(target_y0 + self.pan_depth[1] * step_mm, y_min), y_max))
+
     # --- Left hand: J4 / J5 / J6 gestures -------------------------------------------------------
 
     def track_left_hand(self, hand: Hand, width: int, height: int, now: float,
                         result: FrameResult) -> None:
-        """J4 / J5 / J6 jog from the left-hand gesture (each joint 0 while its lock is on)."""
+        """Zoom toggle from the left pinch, else J4 / J5 / J6 jog from the gesture (0 while locked)."""
         if now - self.t_left_seen > hp.LOST_RESET_S:
             self.gesture.reset()
         self.t_left_seen = now
         result.left_seen = True
+
+        # pinch: the zoom toggles only when it closes (open -> closed), opening does nothing
+        # middle folded = a jog gesture (fist): there the thumb touches the index, it is not a pinch
+        landmarks = hand.landmarks
+        is_jog_hand = wg.folded(landmarks, wg.MIDDLE)
+        ratio = hp.PINCH_OPEN + 1.0 if is_jog_hand else hp.pinch_ratio(landmarks, width, height)
+        was_pinched = self.left_pinch.closed
+        is_pinched = self.left_pinch.update(ratio)
+        if is_pinched and not was_pinched:
+            self.toggle_zoom()                       # same as key 1: re-anchors, no jump
+        if is_pinched:
+            self.gesture.update(None, now)           # no wrist jog while pinching
+            return
 
         gesture = self.gesture.update(wg.classify(hand.landmarks), now)
         jog = wg.jog_directions(gesture)
@@ -277,13 +409,14 @@ class TargetAssembler(Node):
 
     # --- Gripper, target, publishing ------------------------------------------------------------
 
-    def update_gripper(self, pinch_ratio: float | None) -> None:
+    def update_gripper(self, pinch_ratio: float | None, now: float) -> None:
         """Open / close from the pinch; log only the changes."""
         closed = self.gripper.update(pinch_ratio)
         if closed == self.pub_closed:
             return
         self.get_logger().info(f"Gripper: {'CLOSE' if closed else 'OPEN'}")
         self.pub_closed = closed
+        self.t_gripper_switched = now
 
     def limited_target(self) -> tuple[Target | None, str]:
         """Published position pulled inside the arm limits, plus the active limit name ('' if none)."""
@@ -358,6 +491,22 @@ class TargetAssembler(Node):
         corner_a = hp.robot_to_px(*self.zoomed_xy(x_min, y_min), rect)
         corner_b = hp.robot_to_px(*self.zoomed_xy(x_max, y_max), rect)
         cv2.rectangle(frame, corner_a, corner_b, CYAN, 1)
+        self.draw_pan_band(frame, rect)
+
+    def draw_pan_band(self, frame: np.ndarray, rect: Rect) -> None:
+        """Inner border of the edge band (thin) and the side the window is sliding towards (thick)."""
+        (x_min, x_max), (y_min, y_max) = WORKSPACE_MM['x'], WORKSPACE_MM['y']
+        band_x = PAN_EDGE_FRACTION * (x_max - x_min)
+        band_y = PAN_EDGE_FRACTION * (y_max - y_min)
+        cv2.rectangle(frame, hp.robot_to_px(x_min + band_x, y_min + band_y, rect),
+                      hp.robot_to_px(x_max - band_x, y_max - band_y, rect), CYAN, 1)
+        depth_x, depth_y = self.pan_depth
+        if depth_x:
+            edge_x = x_max if depth_x > 0 else x_min
+            cv2.line(frame, hp.robot_to_px(edge_x, y_min, rect), hp.robot_to_px(edge_x, y_max, rect), CYAN, 4)
+        if depth_y:
+            edge_y = y_max if depth_y > 0 else y_min
+            cv2.line(frame, hp.robot_to_px(x_min, edge_y, rect), hp.robot_to_px(x_max, edge_y, rect), CYAN, 4)
 
     def draw_target(self, frame: np.ndarray, rect: Rect, target: Target) -> Pixel:
         """Target dot: size shows z, colour shows the gripper. Returns its pixel position."""
@@ -391,8 +540,13 @@ class TargetAssembler(Node):
             fps = 1.0 / max(now - self.t_prev, 1e-6)
             hp.draw_status(frame, *self.pub_xy, self.speed.v, 0.0, self.pub_closed,
                            result.pinch_ratio, result.tracking, result.inside, fps)
-            z_colour = hp.YELLOW if self.depth.locked else hp.WHITE
-            cv2.putText(frame, f"z {self.pub_z:6.1f} mm", (200, 48), FONT, 0.6, z_colour, 2)
+            is_pinch_held = self.pinch_held_mm is not None
+            z_colour = hp.YELLOW if self.depth.locked or is_pinch_held else hp.WHITE
+            offset_x, offset_y, offset_z = self.pinch_offset_mm
+            z_text = f"z {self.pub_z:6.1f} mm  (pinch offset {offset_x:+.0f} {offset_y:+.0f} {offset_z:+.0f})"
+            if is_pinch_held:
+                z_text += "  HELD: pinch"
+            cv2.putText(frame, z_text, (200, 48), FONT, 0.6, z_colour, 2)
         if limit:
             cv2.putText(frame, f"LIMIT: {limit}", (200, 72), FONT, 0.6, ORANGE, 2)
 
@@ -437,6 +591,9 @@ class TargetAssembler(Node):
         self.filter_y.reset()
         self.gesture.reset()
         self.depth.reset_filter()
+        self.pinch_offset_mm = (0.0, 0.0, 0.0)       # R also clears an accumulated pinch offset
+        self.pinch_held_mm = None
+        self.pinch_last_mm = None
 
     def toggle_skeleton(self) -> None:
         self.show_skeleton = not self.show_skeleton
@@ -459,8 +616,10 @@ class TargetAssembler(Node):
     def toggle_zoom(self) -> None:
         self.is_zoomed = not self.is_zoomed
         self.zoom_anchor = None
+        self.pan_depth = (0.0, 0.0)
         if self.is_zoomed:
-            self.get_logger().info(f"Zoom ON: xy motion / {ZOOM_SCALE:.0f} around the current target")
+            self.get_logger().info(f"Zoom ON: xy motion / {ZOOM_SCALE:.0f}, z motion / {ZOOM_SCALE_Z:.0f} "
+                                   "around the current target")
         else:
             self.get_logger().info("Zoom OFF: back to the global workspace (robot re-approaches slowly)")
 

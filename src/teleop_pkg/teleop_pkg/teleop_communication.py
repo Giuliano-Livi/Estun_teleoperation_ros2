@@ -28,7 +28,8 @@ from teleop_pkg.limits import WORKSPACE_MM
 
 # --- Node settings ------------------------------------------------------------------------------
 
-RATE_HZ = 100                      # command rate: the controller (250 Hz) interpolates between commands
+RATE_HZ = 250                      # command rate = controller rate: one new command per controller cycle
+#                                    (at 100 Hz each command was held for 2 or 3 cycles: uneven steps)
 BASE_FRAME = 'base_link'
 TOOL_FRAME = 'tool0'
 MAP_FRAME_ID = 'estun_world'       # frame name used by target_assembler for the mm points
