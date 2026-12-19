@@ -4,10 +4,10 @@ Starts the estun_mini bringup with forward_position_controller active, then the 
     target_assembler      camera + MediaPipe -> /hand/target_mm, /hand/gripper, /hand/tracking
     teleop_communication  hand target -> box clamp, step limit, IK -> /forward_position_controller/commands
 
-    ros2 launch teleop_pkg teleop_sim.launch.py                       # simulation (fake hardware)
-    ros2 launch teleop_pkg teleop_sim.launch.py use_camera:=false     # no camera, publish targets by hand
-    ros2 launch teleop_pkg teleop_sim.launch.py use_fake_hardware:=false robot_ip:=192.168.6.63   # real robot
-    ros2 launch teleop_pkg teleop_sim.launch.py speed_plot:=true      # + live joint speed plot (debug)
+    ros2 launch teleop_pkg teleop.launch.py                       # simulation (fake hardware)
+    ros2 launch teleop_pkg teleop.launch.py use_camera:=false     # no camera, publish targets by hand
+    ros2 launch teleop_pkg teleop.launch.py use_fake_hardware:=false robot_ip:=192.168.6.63   # real robot
+    ros2 launch teleop_pkg teleop.launch.py speed_plot:=true      # + live joint speed plot (debug)
 """
 
 import os
