@@ -1,6 +1,6 @@
 [submodule "src/estun_description"]
 	path = src/estun_description
-	url = https://github.com/Giuliano-Livi/estun_description.git
+	url = https://github.com/Edoardo-Setti/estun_description.git
 	branch = main
 [submodule "src/estun_mini"]
 	path = src/estun_mini
