@@ -6,11 +6,7 @@
 	path = src/estun_mini
 	url = https://github.com/Giuliano-Livi/estun_mini.git
 	branch = main
-[submodule "src/estun_ros2_branch_giusto"]
-	path = src/estun_ros2_branch_giusto
-	url = https://github.com/Giuliano-Livi/estun_ros2_branch_giusto.git
-	branch = main
-[submodule "src/joint_position_ramp"]
-	path = src/joint_position_ramp
-	url = https://github.com/Giuliano-Livi/joint_position_ramp.git
-	branch = main
+[submodule "src/estun_ros2"]
+	path = src/estun_ros2
+	url = https://github.com/Edoardo-Setti/estun_ros2.git
+	branch = V1.0.0.17

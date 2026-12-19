@@ -1,0 +1,7 @@
+# QoS overrides for ros2 bag record: match teleop_communication's VOLATILE publisher, otherwise the
+# recorder may subscribe as TRANSIENT_LOCAL (if it starts first) and records 0 commands.
+/forward_position_controller/commands:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 10

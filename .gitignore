@@ -6,3 +6,7 @@ log/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Recorded bags (keep only the QoS override file)
+src/bags/*
+!src/bags/qos.yaml
