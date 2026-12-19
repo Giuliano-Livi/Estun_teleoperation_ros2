@@ -3,7 +3,9 @@
 Works the same in simulation (fake hardware) and on the real robot:
     hand target (mm) -> safety box, dead band, step limit -> MoveIt /compute_ik (tool pointing down)
     -> wrist override (J4, J5 / J6 jog offsets) -> singularity / jump checks -> joint ramp (speed + acceleration
-    limits) -> /forward_position_controller/commands at 100 Hz
+    limits) -> /forward_position_controller/commands at 250 Hz
+
+Pure logic lives in joint_ramp.py (speed / acceleration ramp) and wrist_jog.py (J4 / J5 / J6).
 
 Subscribes /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_jog, /hand/j5_jog, /hand/j6_jog,
            /hand/wrist_home, /joint_states, TF base_link -> tool0
@@ -24,7 +26,11 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from teleop_pkg.limits import WORKSPACE_MM
+from teleop_pkg import topics
+from teleop_pkg.joint_ramp import JointRamp
+from teleop_pkg.numeric import clamp
+from teleop_pkg.workspace import WORKSPACE_MM
+from teleop_pkg.wrist_jog import WristJog
 
 # --- Node settings ------------------------------------------------------------------------------
 
@@ -32,7 +38,6 @@ RATE_HZ = 250                      # command rate = controller rate: one new com
 #                                    (at 100 Hz each command was held for 2 or 3 cycles: uneven steps)
 BASE_FRAME = 'base_link'
 TOOL_FRAME = 'tool0'
-MAP_FRAME_ID = 'estun_world'       # frame name used by target_assembler for the mm points
 JOINT_NAMES = [f'joint_{i}' for i in range(1, 7)]
 TF_MAX_AGE_S = 0.25                # older tool0 TF = robot state unknown: do not move
 TARGET_TIMEOUT = 0.5               # s, hand inputs older than this are ignored (hold)
@@ -54,27 +59,6 @@ IK_GROUP = 'estun_mini_manipulator'
 IK_TIMEOUT_S = 0.005               # KDL answers in ~1 ms near the seed; no answer = hold
 MAX_JOINT_STEP = 1.5               # rad, larger = IK flip (a real flip is close to pi)
 J5_MIN = math.radians(5.0)         # wrist singularity margin
-
-# --- Wrist gestures -----------------------------------------------------------------------------
-
-W_MAX = 5.0                        # rad/s, max speed of J4 while going home
-J4_LIMIT = math.radians(170.0)     # |J4| limit (joint limit 190 deg)
-J5_LIMIT = math.radians(115.0)     # |J5| limit (URDF 120 deg)
-J6_LIMIT = math.radians(350.0)     # |J6| limit (URDF 360 deg)
-JOG_SPEED = 0.4                    # rad/s, J4 / J5 / J6 speed while a gesture is held (caps 0.57 / 0.61 / 0.71)
-J4_JOG_SIGN = 1.0                  # flip to -1.0 if the J4 gestures turn the wrong way
-J5_JOG_SIGN = 1.0                  # flip to -1.0 if the J5 gestures turn the wrong way
-J6_JOG_SIGN = 1.0                  # flip to -1.0 if the J6 gestures turn the wrong way
-
-# --- Joint ramp ---------------------------------------------------------------------------------
-
-SPEED_SCALE = 1.0                  # 1.0 = current lab limits (5% of datasheet); 2.0 = twice as fast
-ACC_SCALE = 1.0
-JOINT_V_MAX = tuple(SPEED_SCALE * v for v in (0.42, 0.35, 0.45, 0.57, 0.61, 0.71))   # rad/s
-JOINT_A_MAX = tuple(ACC_SCALE * a for a in (1.18, 0.75, 1.15, 4.53, 2.09, 2.70))     # rad/s^2
-GOAL_PERIOD_START = 1.0 / 30.0     # s, first guess of the interval between goals (camera rate)
-PERIOD_SMOOTH = 0.2                # smoothing of the measured interval between goals (1 = none)
-PERIOD_LIMITS = (0.01, 0.1)        # s, the measured interval is kept inside this range
 
 # --- Gripper ------------------------------------------------------------------------------------
 
@@ -105,89 +89,6 @@ class IkAnswer:
     setpoint: Point3
 
 
-# --- Helpers ------------------------------------------------------------------------------------
-
-def clamp(value: float, low: float, high: float) -> float:
-    """value limited to [low, high]."""
-    return max(low, min(high, value))
-
-
-def step_towards(current: float, target: float, max_step: float) -> float:
-    """current moved towards target by at most max_step."""
-    return current + clamp(target - current, -max_step, max_step)
-
-
-def synced_velocities(q_from: list[float], q_to: list[float], duration_s: float) -> list[float]:
-    """Velocities reaching q_to in duration_s, slowed by one common factor to respect JOINT_V_MAX.
-
-    The common factor keeps the joints in sync, so the motion stays on a straight line in joint space.
-    """
-    velocities = [(to - frm) / duration_s for frm, to in zip(q_from, q_to)]
-    scale = min([1.0] + [v_max / abs(v) for v, v_max in zip(velocities, JOINT_V_MAX) if abs(v) > 1e-9])
-    return [scale * v for v in velocities]
-
-
-def limited_joint_step(q: float, v_prev: float, q_goal: float, v_wanted: float, a_max: float,
-                       dt: float) -> tuple[float, float]:
-    """One cycle of one joint: braking, acceleration limit and exact landing. Returns (q, v)."""
-    distance = q_goal - q
-    # braking: never faster than what can still stop at the goal, v^2 = 2 a d
-    v_stop = math.sqrt(2.0 * a_max * abs(distance))
-    v = clamp(v_wanted, -v_stop, v_stop)
-    v = v_prev + clamp(v - v_prev, -a_max * dt, a_max * dt)
-    # land exactly on the goal if the acceleration limit allows it now (v_prev -> v_land) and next
-    # cycle (v_land -> 0); otherwise the discrete ramp keeps oscillating around the goal
-    v_land = distance / dt
-    if abs(v_land) <= a_max * dt and abs(v_land - v_prev) <= a_max * dt:
-        return q_goal, v_land
-    return q + v * dt, v
-
-
-# --- Joint ramp ---------------------------------------------------------------------------------
-
-class JointRamp:
-    """Interpolates the 30 Hz goals into 100 Hz commands with per-joint speed and acceleration limits."""
-
-    def __init__(self):
-        self.q_goal: list[float] | None = None    # where the ramp is heading
-        self.q_sent: list[float] | None = None    # last command sent
-        self.q_vel: list[float] | None = None     # rad/s of the last command
-        self.steps_left = 0                       # cycles left to reach q_goal
-        self.goal_period = GOAL_PERIOD_START      # measured interval between position goals, s
-        self.last_goal_time_s: float | None = None
-
-    def start_at(self, joints: list[float]) -> None:
-        """Start from the measured joints, at rest."""
-        self.q_sent = list(joints)
-        self.q_vel = [0.0] * len(joints)
-
-    def set_goal(self, q: list[float], is_new_position: bool, now_s: float) -> None:
-        """New accepted joints: reach them over the time until the next goal is expected."""
-        self.q_goal = list(q)
-        if not is_new_position:
-            self.steps_left = max(self.steps_left, 1)          # wrist only: keep the current ramp
-            return
-        if self.last_goal_time_s is not None:
-            interval = clamp(now_s - self.last_goal_time_s, *PERIOD_LIMITS)
-            self.goal_period = PERIOD_SMOOTH * interval + (1.0 - PERIOD_SMOOTH) * self.goal_period
-        self.last_goal_time_s = now_s
-        self.steps_left = max(1, round(self.goal_period * RATE_HZ))
-
-    def step(self) -> list[float] | None:
-        """Next command (rad), or None if no goal was accepted yet."""
-        if self.q_goal is None or self.q_sent is None or self.q_vel is None:
-            return None
-        dt = 1.0 / RATE_HZ
-        v_wanted = synced_velocities(self.q_sent, self.q_goal, max(self.steps_left, 1) * dt)
-        steps = [limited_joint_step(q, v_prev, q_goal, v, a_max, dt)
-                 for q, v_prev, q_goal, v, a_max
-                 in zip(self.q_sent, self.q_vel, self.q_goal, v_wanted, JOINT_A_MAX)]
-        self.q_sent = [q for q, _ in steps]
-        self.q_vel = [v for _, v in steps]
-        self.steps_left = max(self.steps_left - 1, 0)
-        return self.q_sent
-
-
 # --- Node ---------------------------------------------------------------------------------------
 
 class TeleopCommunication(Node):
@@ -211,32 +112,26 @@ class TeleopCommunication(Node):
         self.q_base: list[float] | None = None   # last accepted IK solution with the tool pointing down
         self.approached = False                  # False = moving towards the hand: slow (V_APPROACH)
 
-        # wrist commands (rate limited)
-        self.j4_cmd: float | None = None         # rad
-        self.j5_offset = 0.0                     # rad, added to the IK J5 (jogged by the gestures)
-        self.j6_offset = 0.0                     # rad, added to the IK J6
-        self.j4_home: float | None = None        # rad, startup J4 (wrist home)
-        self.is_homing = False                   # True = wrist going home, hand wrist inputs ignored
-
-        self.ramp = JointRamp()
+        self.wrist = WristJog(RATE_HZ)           # J4 / J5 / J6 from the left-hand gestures
+        self.ramp = JointRamp(RATE_HZ)
 
         self.tf_buffer = Buffer()                # keeps the recent TF so lookups can be answered
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        self.create_subscription(PointStamped, '/hand/target_mm', self.on_hand_target, 1)
-        self.create_subscription(Bool, '/hand/gripper', self.on_gripper, 1)
-        self.create_subscription(Bool, '/hand/tracking', self.on_tracking, 1)
-        self.create_subscription(JointState, '/joint_states', self.on_joint_states, 1)
-        self.create_subscription(Float64, '/hand/j4_jog', self.on_j4_jog, 1)
-        self.create_subscription(Float64, '/hand/j5_jog', self.on_j5_jog, 1)
-        self.create_subscription(Float64, '/hand/j6_jog', self.on_j6_jog, 1)
-        self.create_subscription(Empty, '/hand/wrist_home', self.on_wrist_home, 1)
+        self.create_subscription(PointStamped, topics.HAND_TARGET, self.on_hand_target, 1)
+        self.create_subscription(Bool, topics.HAND_GRIPPER, self.on_gripper, 1)
+        self.create_subscription(Bool, topics.HAND_TRACKING, self.on_tracking, 1)
+        self.create_subscription(JointState, topics.JOINT_STATES, self.on_joint_states, 1)
+        self.create_subscription(Float64, topics.J4_JOG, self.on_j4_jog, 1)
+        self.create_subscription(Float64, topics.J5_JOG, self.on_j5_jog, 1)
+        self.create_subscription(Float64, topics.J6_JOG, self.on_j6_jog, 1)
+        self.create_subscription(Empty, topics.WRIST_HOME, self.on_wrist_home, 1)
 
-        self.command_pub = self.create_publisher(Float64MultiArray, '/forward_position_controller/commands', 1)
-        self.tcp_pub = self.create_publisher(PointStamped, '/hand/tcp_mm', 1)
+        self.command_pub = self.create_publisher(Float64MultiArray, topics.JOINT_COMMANDS, 1)
+        self.tcp_pub = self.create_publisher(PointStamped, topics.ROBOT_TCP, 1)
 
-        self.ik_client = self.create_client(GetPositionIK, '/compute_ik')
-        self.gripper_client = self.create_client(SetDo, '/estun/set_do')
+        self.ik_client = self.create_client(GetPositionIK, topics.COMPUTE_IK)
+        self.gripper_client = self.create_client(SetDo, topics.SET_DO)
 
         self.timer = self.create_timer(1.0 / RATE_HZ, self.update)
 
@@ -282,14 +177,14 @@ class TeleopCommunication(Node):
             else:
                 base, command, is_new_position = answer.joints, answer.setpoint, True
 
-        old_wrist = (self.j4_cmd, self.j5_offset, self.j6_offset)
+        old_wrist = self.wrist.command
         is_wrist_changed = self.update_wrist(base)
         if base is None or not (is_new_position or is_wrist_changed):
             return
 
-        q = self.wrist_override(base)
+        q = self.wrist.override(base)
         if not self.is_solution_safe(q):
-            self.j4_cmd, self.j5_offset, self.j6_offset = old_wrist   # undo the wrist step too
+            self.wrist.command = old_wrist                             # undo the wrist step too
             self.get_logger().warn("Near a singularity or joint jump: holding position",
                                    throttle_duration_sec=1.0)
             return
@@ -309,72 +204,21 @@ class TeleopCommunication(Node):
     # --- Wrist (left hand: J4 / J5 / J6 jogged by gestures) ------------------------------------
 
     def update_wrist(self, base: list[float] | None) -> bool:
-        """Jog j4_cmd and the J5 / J6 offsets with the hand gestures; True if anything changed."""
-        max_step = W_MAX / RATE_HZ
-        is_changed = False
-        if self.j4_cmd is None and self.q_base is not None:
-            self.j4_cmd = self.q_base[3]                         # start from the current J4
-            self.j4_home = self.j4_cmd                           # startup J4 = wrist home
-        if self.is_homing:
-            return self.step_home(max_step)
-
-        # J4: absolute command, jogged while the gesture is held and fresh, else hold
-        if self.j4_cmd is not None:
-            new_j4 = self.jogged_offset(self.j4_cmd, 0.0, J4_JOG_SIGN * self.jog(
-                self.hand.j4_jog, self.hand.j4_jog_stamp), J4_LIMIT)
-            is_changed |= new_j4 != self.j4_cmd
-            self.j4_cmd = new_j4
-
-        # J5 / J6: jog while the gesture is held and fresh, else hold
-        if base is not None:
-            new_j5 = self.jogged_offset(self.j5_offset, base[4], J5_JOG_SIGN * self.jog(
-                self.hand.j5_jog, self.hand.j5_jog_stamp), J5_LIMIT)
-            new_j6 = self.jogged_offset(self.j6_offset, base[5], J6_JOG_SIGN * self.jog(
-                self.hand.j6_jog, self.hand.j6_jog_stamp), J6_LIMIT)
-            is_changed |= new_j5 != self.j5_offset or new_j6 != self.j6_offset
-            self.j5_offset, self.j6_offset = new_j5, new_j6
-        return is_changed
-
-    def step_home(self, max_step: float) -> bool:
-        """One cycle of the wrist home: J4 to the startup J4, J5 / J6 offsets to 0 (IK tool down).
-
-        J4 at the J4 command speed, J5 / J6 at JOG_SPEED; the joint ramp limits all of them further.
-        """
-        jog_step = JOG_SPEED / RATE_HZ
-        old = (self.j4_cmd, self.j5_offset, self.j6_offset)
-        if self.j4_cmd is not None and self.j4_home is not None:
-            self.j4_cmd = step_towards(self.j4_cmd, self.j4_home, max_step)
-        self.j5_offset = step_towards(self.j5_offset, 0.0, jog_step)
-        self.j6_offset = step_towards(self.j6_offset, 0.0, jog_step)
-        if (self.j4_cmd, self.j5_offset, self.j6_offset) == (self.j4_home, 0.0, 0.0):
-            self.is_homing = False
+        """Jog J4 and the J5 / J6 offsets with the fresh hand gestures (or go home); True if anything changed."""
+        if self.q_base is not None:
+            self.wrist.start_at(self.q_base[3])                  # startup J4 = wrist home
+        was_homing = self.wrist.is_homing
+        jogs = (self.jog(self.hand.j4_jog, self.hand.j4_jog_stamp),
+                self.jog(self.hand.j5_jog, self.hand.j5_jog_stamp),
+                self.jog(self.hand.j6_jog, self.hand.j6_jog_stamp))
+        is_changed = self.wrist.update(base, jogs)
+        if was_homing and not self.wrist.is_homing:
             self.get_logger().info("Wrist home reached")
-        return (self.j4_cmd, self.j5_offset, self.j6_offset) != old
+        return is_changed
 
     def jog(self, direction: float, stamp: Time | None) -> float:
         """Jog direction (-1, 0, +1) if fresh, else 0 (camera node stopped: stop jogging)."""
         return clamp(direction, -1.0, 1.0) if self.is_fresh(stamp) else 0.0
-
-    @staticmethod
-    def jogged_offset(offset: float, base_joint: float, direction: float, limit: float) -> float:
-        """offset moved one cycle at JOG_SPEED, kept so that base_joint + offset stays in +-limit.
-
-        Clamping the offset (not only the joint) avoids wind-up: reversing acts at once at a limit.
-        """
-        joint = clamp(base_joint + offset + direction * JOG_SPEED / RATE_HZ, -limit, limit)
-        return joint - base_joint
-
-    def wrist_override(self, q_base: list[float]) -> list[float]:
-        """Tool-down IK solution -> joints sent: J4 = commanded J4, J5 / J6 = IK value + jog offset.
-
-        J1-J3 (wrist position) are kept, so the tool turns about the wrist.
-        """
-        q = list(q_base)
-        if self.j4_cmd is not None:
-            q[3] = self.j4_cmd
-        q[4] = clamp(q_base[4] + self.j5_offset, -J5_LIMIT, J5_LIMIT)
-        q[5] = clamp(q_base[5] + self.j6_offset, -J6_LIMIT, J6_LIMIT)
-        return q
 
     # --- Cartesian set point --------------------------------------------------------------------
 
@@ -500,7 +344,7 @@ class TeleopCommunication(Node):
 
     def on_wrist_home(self, _msg: Empty) -> None:
         """Key T in target_assembler: bring J4 / J5 / J6 back to the startup pose."""
-        self.is_homing = True
+        self.wrist.go_home()
         self.get_logger().info("Wrist home: J4 to startup, J5 / J6 offsets to 0")
 
     def is_fresh(self, stamp: Time | None) -> bool:
@@ -540,7 +384,7 @@ class TeleopCommunication(Node):
 
     def stream_command(self) -> None:
         """One ramp step towards the goal, published every cycle (also when holding)."""
-        if self.ramp.q_sent is None and self.joints is not None:
+        if not self.ramp.is_started and self.joints is not None:
             self.ramp.start_at(self.joints)
         q = self.ramp.step()
         if q is not None:
@@ -558,7 +402,7 @@ class TeleopCommunication(Node):
             return
         msg = PointStamped()
         msg.header.stamp = self.tcp_stamp.to_msg()
-        msg.header.frame_id = MAP_FRAME_ID
+        msg.header.frame_id = topics.MAP_FRAME_ID
         msg.point.x, msg.point.y, msg.point.z = (v * 1000.0 for v in self.tcp_pos)
         self.tcp_pub.publish(msg)
 

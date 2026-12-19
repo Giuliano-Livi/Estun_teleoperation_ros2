@@ -1,6 +1,9 @@
-"""Left-hand gestures -> J4 / J5 / J6 jog directions (-1, 0, +1).
+"""Hand gestures: pinch -> gripper (right hand) or zoom toggle (left hand), left-hand J4 / J5 / J6 jogs.
 
-Middle and ring folded (for the pinky the ring may be half bent), then:
+Pinch: thumb tip - index tip distance / hand size, two thresholds (hysteresis) + confirm frames,
+so the gripper never flickers around a single threshold. Hand lost -> the state is kept.
+
+Jogs, left hand, middle and ring folded (for the pinky the ring may be half bent), then:
     pinky up   (index folded)        -> J4 +
     pinky down (index folded)        -> J4 -
 and with the pinky folded too:
@@ -16,7 +19,13 @@ Geometry and thresholds from estun_hand_teleop/gestures.py.
 """
 import math
 
-# --- Settings -----------------------------------------------------------------------------------
+# --- Pinch --------------------------------------------------------------------------------------
+
+PINCH_CLOSE = 0.25                # ratio below this -> close
+PINCH_OPEN = 0.45                 # ratio above this -> open (gap between the two = hysteresis)
+PINCH_CONFIRM = 4                 # identical frames needed to switch (~0.13 s at 30 fps)
+
+# --- Jog gestures -------------------------------------------------------------------------------
 
 GESTURE_TO_JOG = {                # gesture -> (joint, direction)
     "pinky_up": ("j4", +1),
@@ -33,15 +42,56 @@ THUMB_OUT = 0.55                  # thumb tip - index knuckle distance / palm si
 N_CONFIRM = 3                     # equal frames needed to start a jog (~0.1 s at 30 fps)
 T_LOSS_S = 0.15                   # s, the active jog stops after this long without its gesture
 
+# --- MediaPipe landmarks ------------------------------------------------------------------------
+
 WRIST = 0
 THUMB = (1, 2, 3, 4)              # CMC, MCP, IP, tip
 INDEX = (5, 6, 7, 8)              # MCP, PIP, DIP, tip
 MIDDLE = (9, 10, 11, 12)
 RING = (13, 14, 15, 16)
 PINKY = (17, 18, 19, 20)
+THUMB_TIP, INDEX_TIP, MIDDLE_MCP = THUMB[3], INDEX[3], MIDDLE[0]
 
 
-# --- Geometry -----------------------------------------------------------------------------------
+# --- Pinch -> gripper ---------------------------------------------------------------------------
+
+def pinch_ratio(landmarks, width: int, height: int) -> float | None:
+    """Thumb-index distance / hand size, in PIXELS (normalised x and y have different scales)."""
+    def px(index: int) -> tuple[float, float]:
+        return landmarks[index].x * width, landmarks[index].y * height
+    size = math.dist(px(WRIST), px(MIDDLE_MCP))
+    if size < 1e-6:
+        return None
+    return math.dist(px(THUMB_TIP), px(INDEX_TIP)) / size
+
+
+class Gripper:
+    """Open / closed with hysteresis and confirm frames. Starts open."""
+
+    def __init__(self):
+        self.closed = False
+        self._count = 0
+
+    def update(self, ratio: float | None) -> bool:
+        """Feed this frame's pinch ratio (None = no hand: keep the state); returns closed."""
+        if ratio is None:
+            self._count = 0
+            return self.closed
+        want = self.closed
+        if not self.closed and ratio < PINCH_CLOSE:
+            want = True
+        elif self.closed and ratio > PINCH_OPEN:
+            want = False
+        if want != self.closed:
+            self._count += 1
+            if self._count >= PINCH_CONFIRM:
+                self.closed, self._count = want, 0
+        else:
+            self._count = 0
+        return self.closed
+
+
+# --- Jog geometry -------------------------------------------------------------------------------
 
 def _dist(a, b) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
@@ -75,6 +125,11 @@ def vertical(start, end, palm: float, tol_deg: float = ANGLE_TOL_DEG) -> str | N
     return None
 
 
+def is_jog_hand(lm) -> bool:
+    """Middle finger folded = a jog gesture (fist): there the thumb touches the index, it is not a pinch."""
+    return folded(lm, MIDDLE)
+
+
 def classify(lm) -> str | None:
     """Gesture of one hand in one frame (a GESTURE_TO_JOG key) or None."""
     palm = _dist(lm[WRIST], lm[MIDDLE[0]])          # wrist -> middle knuckle = hand scale
@@ -95,7 +150,7 @@ def classify(lm) -> str | None:
     return None
 
 
-# --- Over time ----------------------------------------------------------------------------------
+# --- Jog over time ------------------------------------------------------------------------------
 
 class GestureFilter:
     """Per-frame gesture -> stable gesture: one bad frame never starts or stops a jog."""
@@ -128,6 +183,7 @@ class GestureFilter:
         return self.active
 
     def reset(self) -> None:
+        """Forget the active and the candidate gesture."""
         self.__init__()
 
 
