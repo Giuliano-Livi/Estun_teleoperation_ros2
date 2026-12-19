@@ -1,8 +1,8 @@
 """Joint ramp and wrist jog: limits respected, goals reached, home works. No ROS needed."""
 import math
 
-from teleop_pkg.joint_ramp import JOINT_A_MAX, JOINT_V_MAX, JointRamp
-from teleop_pkg.wrist_jog import J5_LIMIT, JOG_SPEED, WristCommand, WristJog
+from teleop_pkg.lib.joint_ramp import JOINT_A_MAX, JOINT_V_MAX, JointRamp
+from teleop_pkg.lib.wrist_jog import J5_LIMIT, JOG_SPEED, WristCommand, WristJog
 
 RATE_HZ = 250                      # same as teleop_communication
 TOLERANCE = 1e-9                   # rad, floating point margin on the limit checks

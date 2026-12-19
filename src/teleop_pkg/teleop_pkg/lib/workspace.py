@@ -13,7 +13,7 @@ Mapping (mirror view, as in front of a mirror):
 """
 import math
 
-from teleop_pkg.numeric import clamp
+from teleop_pkg.lib.numeric import clamp
 
 # --- Workspace ----------------------------------------------------------------------------------
 

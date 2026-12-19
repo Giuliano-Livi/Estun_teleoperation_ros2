@@ -1,13 +1,13 @@
 """Hand tracking node: webcam + MediaPipe -> hand targets for the robot.
 
 Right hand: tool position (x, y from the image, z from the hand size), gripper (pinch).
-Left hand:  J4 / J5 / J6 jog gestures (see gestures.py):
+Left hand:  J4 / J5 / J6 jog gestures (see lib/gestures.py):
             pinky up -> J4 +, pinky down -> J4 -, index up -> J5 +, index down -> J5 -,
             thumb up -> J6 +, thumb down -> J6 -.
             Pinch (thumb + index closed, as for the gripper) toggles the zoom, like key 1.
 
-Per right-hand frame:  wrist px -> One Euro -> workspace mm (workspace.py), palm size -> z (hand_depth.py)
-                       -> zoom (zoom.py) -> pinch lock (pinch_lock.py) -> dead band -> arm limits -> publish
+Per right-hand frame:  wrist px -> One Euro -> workspace mm (lib/workspace.py), palm size -> z (lib/hand_depth.py)
+                       -> zoom (lib/zoom.py) -> pinch lock (lib/pinch_lock.py) -> dead band -> arm limits -> publish
 
 Publishes  /hand/target_mm, /hand/tracking, /hand/gripper,
            /hand/j4_jog, /hand/j5_jog, /hand/j6_jog (-1, 0, +1 every frame), /hand/wrist_home (on key T)
@@ -28,13 +28,13 @@ from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
 from std_msgs.msg import Bool, Empty, Float64
 
-from teleop_pkg import gestures, overlay, topics
-from teleop_pkg.filters import HandSpeed, OneEuro
-from teleop_pkg.hand_depth import DepthZ
-from teleop_pkg.hand_tracker import Hand, HandTracker, draw_hands
-from teleop_pkg.pinch_lock import PinchLock
-from teleop_pkg.workspace import Rect, limit_target, px_to_robot, work_rect_px
-from teleop_pkg.zoom import ZOOM_SCALE, ZOOM_SCALE_Z, ZoomWindow
+from teleop_pkg.lib import gestures, overlay, topics
+from teleop_pkg.lib.filters import HandSpeed, OneEuro
+from teleop_pkg.lib.hand_depth import DepthZ
+from teleop_pkg.lib.hand_tracker import Hand, HandTracker, draw_hands
+from teleop_pkg.lib.pinch_lock import PinchLock
+from teleop_pkg.lib.workspace import Rect, limit_target, px_to_robot, work_rect_px
+from teleop_pkg.lib.zoom import ZOOM_SCALE, ZOOM_SCALE_Z, ZoomWindow
 
 # --- Node settings ------------------------------------------------------------------------------
 

@@ -6,7 +6,7 @@ Home (key T): J4 back to its startup value, J5 / J6 offsets back to 0 (tool poin
 import math
 from dataclasses import dataclass
 
-from teleop_pkg.numeric import clamp, step_towards
+from teleop_pkg.lib.numeric import clamp, step_towards
 
 W_MAX = 5.0                        # rad/s, max speed of J4 while going home
 J4_LIMIT = math.radians(170.0)     # |J4| limit (joint limit 190 deg)

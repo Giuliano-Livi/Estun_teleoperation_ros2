@@ -19,9 +19,9 @@ import json
 import math
 from pathlib import Path
 
-from teleop_pkg.filters import OneEuro
-from teleop_pkg.numeric import clamp
-from teleop_pkg.workspace import WORKSPACE_MM
+from teleop_pkg.lib.filters import OneEuro
+from teleop_pkg.lib.numeric import clamp
+from teleop_pkg.lib.workspace import WORKSPACE_MM
 
 # --- Settings -----------------------------------------------------------------------------------
 

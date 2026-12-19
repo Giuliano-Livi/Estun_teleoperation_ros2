@@ -8,7 +8,7 @@ box the window slides that way (rate control), so the whole workspace stays reac
 """
 from dataclasses import dataclass
 
-from teleop_pkg.workspace import WORKSPACE_MM, clamp_to_workspace
+from teleop_pkg.lib.workspace import WORKSPACE_MM, clamp_to_workspace
 
 ZOOM_SCALE = 4.0                  # hand xy motion / robot xy motion in zoom: hand jitter shrinks too
 ZOOM_SCALE_Z = ZOOM_SCALE         # hand z motion / robot z motion in zoom (z range in zoom = 200 mm / this)

@@ -5,10 +5,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from teleop_pkg.gestures import INDEX_TIP, PINCH_CLOSE, PINCH_OPEN, THUMB_TIP
-from teleop_pkg.hand_depth import Z_MAX_MM, Z_MIN_MM, DepthZ
-from teleop_pkg.workspace import WORKSPACE_MM, Rect, px_to_robot, robot_to_px
-from teleop_pkg.zoom import ZOOM_SCALE, ZoomWindow, pan_band_mm
+from teleop_pkg.lib.gestures import INDEX_TIP, PINCH_CLOSE, PINCH_OPEN, THUMB_TIP
+from teleop_pkg.lib.hand_depth import Z_MAX_MM, Z_MIN_MM, DepthZ
+from teleop_pkg.lib.workspace import WORKSPACE_MM, Rect, px_to_robot, robot_to_px
+from teleop_pkg.lib.zoom import ZOOM_SCALE, ZoomWindow, pan_band_mm
 
 # --- Style --------------------------------------------------------------------------------------
 

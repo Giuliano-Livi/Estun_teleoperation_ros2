@@ -47,7 +47,7 @@ MAX_HANDS = 2             # right hand moves the robot, left hand wrist + grippe
 MIRROR_VIEW = True        # True = the window behaves like a mirror (recommended)
 SWAP_HANDEDNESS = True    # verified on this setup: with MIRROR_VIEW the raw labels are inverted
 MIN_CONFIDENCE = 0.5      # detection / tracking confidence (higher = fewer false hands)
-MODEL_PATH = Path(__file__).parent / "models" / "hand_landmarker.task"
+MODEL_PATH = Path(__file__).parent.parent / "models" / "hand_landmarker.task"   # teleop_pkg/models
 # =========================================================================================
 
 # One detected hand

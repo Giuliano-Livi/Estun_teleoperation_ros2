@@ -5,7 +5,7 @@ acceleration limit and braking v = sqrt(2 a d) (trapezoidal velocity), exact lan
 """
 import math
 
-from teleop_pkg.numeric import clamp
+from teleop_pkg.lib.numeric import clamp
 
 SPEED_SCALE = 1.0                  # 1.0 = current lab limits (5% of datasheet); 2.0 = twice as fast
 ACC_SCALE = 1.0

@@ -1,9 +1,9 @@
 """Workspace mapping, zoom and pinch lock. No ROS, no camera needed."""
 import math
 
-from teleop_pkg.pinch_lock import PINCH_OFFSET_MAX_MM, PINCH_SETTLE_S, PinchLock
-from teleop_pkg.workspace import WORKSPACE_MM, limit_target, px_to_robot, robot_to_px, work_rect_px
-from teleop_pkg.zoom import V_PAN_MAX_MM_S, ZOOM_SCALE, ZoomWindow
+from teleop_pkg.lib.pinch_lock import PINCH_OFFSET_MAX_MM, PINCH_SETTLE_S, PinchLock
+from teleop_pkg.lib.workspace import WORKSPACE_MM, limit_target, px_to_robot, robot_to_px, work_rect_px
+from teleop_pkg.lib.zoom import V_PAN_MAX_MM_S, ZOOM_SCALE, ZoomWindow
 
 FRAME_DT_S = 1.0 / 30.0            # camera frame period
 OPEN_RATIO = 1.0                   # pinch ratio of an open hand (well above every threshold)

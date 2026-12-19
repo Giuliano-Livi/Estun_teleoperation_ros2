@@ -8,8 +8,8 @@ so hand motion absorbed during the holds can never accumulate.
 """
 import math
 
-from teleop_pkg.numeric import clamp
-from teleop_pkg.workspace import clamp_to_workspace
+from teleop_pkg.lib.numeric import clamp
+from teleop_pkg.lib.workspace import clamp_to_workspace
 
 PINCH_HOLD_RATIO_OPEN = 0.6       # gripper open, pinch ratio below this: fingers closing -> hold xyz
 #                                   (above PINCH_OPEN 0.45, so the hold starts before the shape change)

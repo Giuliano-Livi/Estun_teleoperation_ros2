@@ -50,24 +50,26 @@ ros2 bag record -a --qos-profile-overrides-path /ws/src/bags/qos.yaml -o /ws/src
 
 ## Package layout (`src/teleop_pkg/teleop_pkg`)
 
+The two nodes are at the top, everything they use is in `lib/`:
+
 | File | What it does |
 |---|---|
 | `target_assembler.py` | **Node**, camera side: webcam loop, publishes the hand targets, keys |
 | `teleop_communication.py` | **Node**, command side: safety box, MoveIt IK, approach, gripper, 250 Hz commands |
-| `topics.py` | All topic / service names shared by the two nodes |
-| `workspace.py` | Workspace limits, arm reach limits, camera rectangle <-> robot mm |
-| `hand_tracker.py` | Webcam + MediaPipe (the only file that talks to MediaPipe) |
-| `hand_depth.py` | Palm size -> z, with calibration |
-| `filters.py` | One Euro filter, hand speed |
-| `gestures.py` | Pinch -> gripper, left-hand jog gestures |
-| `zoom.py` | Zoom window: scaled motion around an anchor, edge panning |
-| `pinch_lock.py` | Holds xyz while the hand changes shape for a pinch |
-| `overlay.py` | Everything drawn on the camera image |
-| `joint_ramp.py` | Joint speed / acceleration ramp (`SPEED_SCALE`, `ACC_SCALE`) |
-| `wrist_jog.py` | J4 / J5 / J6 jog and wrist home |
-| `numeric.py` | `clamp`, `step_towards` |
+| `lib/topics.py` | All topic / service names shared by the two nodes |
+| `lib/workspace.py` | Workspace limits, arm reach limits, camera rectangle <-> robot mm |
+| `lib/hand_tracker.py` | Webcam + MediaPipe (the only file that talks to MediaPipe) |
+| `lib/hand_depth.py` | Palm size -> z, with calibration |
+| `lib/filters.py` | One Euro filter, hand speed |
+| `lib/gestures.py` | Pinch -> gripper, left-hand jog gestures |
+| `lib/zoom.py` | Zoom window: scaled motion around an anchor, edge panning |
+| `lib/pinch_lock.py` | Holds xyz while the hand changes shape for a pinch |
+| `lib/overlay.py` | Everything drawn on the camera image |
+| `lib/joint_ramp.py` | Joint speed / acceleration ramp (`SPEED_SCALE`, `ACC_SCALE`) |
+| `lib/wrist_jog.py` | J4 / J5 / J6 jog and wrist home |
+| `lib/numeric.py` | `clamp`, `step_towards` |
 
-The nodes only do ROS; the logic modules are plain Python, tested without ROS or a camera:
+The nodes only do ROS; the `lib/` modules are plain Python, tested without ROS or a camera:
 
 ```bash
 cd /ws/src/teleop_pkg && python3 -m pytest test

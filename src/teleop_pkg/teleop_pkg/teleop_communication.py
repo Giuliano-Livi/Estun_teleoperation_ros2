@@ -5,7 +5,7 @@ Works the same in simulation (fake hardware) and on the real robot:
     -> wrist override (J4, J5 / J6 jog offsets) -> singularity / jump checks -> joint ramp (speed + acceleration
     limits) -> /forward_position_controller/commands at 250 Hz
 
-Pure logic lives in joint_ramp.py (speed / acceleration ramp) and wrist_jog.py (J4 / J5 / J6).
+Pure logic lives in lib/joint_ramp.py (speed / acceleration ramp) and lib/wrist_jog.py (J4 / J5 / J6).
 
 Subscribes /hand/target_mm, /hand/tracking, /hand/gripper, /hand/j4_jog, /hand/j5_jog, /hand/j6_jog,
            /hand/wrist_home, /joint_states, TF base_link -> tool0
@@ -26,11 +26,11 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from teleop_pkg import topics
-from teleop_pkg.joint_ramp import JointRamp
-from teleop_pkg.numeric import clamp
-from teleop_pkg.workspace import WORKSPACE_MM
-from teleop_pkg.wrist_jog import WristJog
+from teleop_pkg.lib import topics
+from teleop_pkg.lib.joint_ramp import JointRamp
+from teleop_pkg.lib.numeric import clamp
+from teleop_pkg.lib.workspace import WORKSPACE_MM
+from teleop_pkg.lib.wrist_jog import WristJog
 
 # --- Node settings ------------------------------------------------------------------------------
 
