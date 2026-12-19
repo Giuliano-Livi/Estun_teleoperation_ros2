@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this code or build on this work, please cite it as below."
+type: software
+title: "Robotic Manipulator Control - Estun ER4-550-MI"
+abstract: "Vision-based pick and place and MediaPipe hand teleoperation (HandJog) of an Estun ER4-550-MI industrial robot, Robotics Laboratory course at Politecnico di Milano."
+authors:
+  - family-names: "Serraino"
+    given-names: "Riccardo"
+  - family-names: "Livi"
+    given-names: "Giuliano"
+  - family-names: "Castelli"
+    given-names: "Enrico"
+  - family-names: "Giovanelli"
+    given-names: "Matteo"
+date-released: 2026-12-17
+repository-code: "https://github.com/riccardoserraino/Robotic_Manipulator"
+license: MIT
