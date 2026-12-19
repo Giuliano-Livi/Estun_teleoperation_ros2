@@ -12,9 +12,9 @@ import math
 # teleop_communication clamps every target to it, target_assembler maps the camera rectangle
 # (x, y) and the calibrated hand depth (z) onto it, so the rectangle edge = workspace edge.
 WORKSPACE_MM = {
-    'x': (200.0, 460.0),
+    'x': (200.0, 550.0),
     'y': (-180.0, 180.0),
-    'z': (100.0, 300.0),
+    'z': (60.0, 300.0),
 }
 
 # In this mode the tool orientation never changes (always the one of pose_home, tool pointing

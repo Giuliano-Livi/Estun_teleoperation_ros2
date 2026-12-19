@@ -69,7 +69,7 @@ BETA = 0.02
 D_CUTOFF = 1.0                  # Hz, filter of the speed estimate (leave it)
 LOST_RESET_S = 0.5              # hand away longer than this -> filter restarts from scratch
 
-MIN_CHANGE_MM = 2.0             # published target changes only if it moves more than this
+MIN_CHANGE_MM = 1.0             # published target changes only if it moves more than this
 
 # Hand SPEED = speed of the filtered wrist (white ring), in mm/s on the robot plane.
 # Computed frame by frame from the filtered position, then lightly smoothed.
